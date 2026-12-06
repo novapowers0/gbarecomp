@@ -133,9 +133,14 @@ def collect(args):
                                  ("libbrotlidec.dll", "brotli"), ("libbrotlicommon.dll", "brotli")):
             if (shipped / library).is_file():
                 packages.add(package)
+        # Fork: newer MSYS2 splits gcc-libs (libgcc/libstdc++) and ships SDL2
+        # as sdl2-compat over SDL3; stage whichever notice folders exist.
+        split = {"gcc-libs": ("libgcc", "libstdc++"), "SDL2": ("sdl2-compat", "SDL3")}
+        licenses = args.mingw / "share/licenses"
         for package in sorted(packages):
-            shutil.copytree(args.mingw / "share/licenses" / package,
-                            output / package, dirs_exist_ok=True)
+            names = (package,) if (licenses / package).is_dir() else split.get(package, (package,))
+            for name in names:
+                shutil.copytree(licenses / name, output / name, dirs_exist_ok=True)
     elif not args.skip_system:
         shutil.copyfile(engine / "platform/android/third_party/SDL/LICENSE.txt", output / "SDL2.txt")
         for package in ("libfreetype6", "libharfbuzz0b", "libpng16-16", "libbrotli1", "libgraphite2-3"):

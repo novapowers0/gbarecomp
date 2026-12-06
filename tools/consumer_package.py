@@ -312,8 +312,13 @@ def main():
     if artwork and (stage/'assets/img/boxart.tga').read_bytes()!=artwork.read_bytes():
         raise SystemExit('Wrong title boxart staged')
     if windows:
-        for dll in ('SDL2.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','zlib1.dll','libEGL.dll','libGLESv2.dll'):
+        for dll in ('SDL2.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','zlib1.dll'):
             shutil.copy2(a.mingw_root/'bin'/dll,stage/dll)
+        # Fork: SDL3.dll is loaded at run time by an sdl2-compat SDL2.dll (not an
+        # import), and ANGLE is optional when the driver provides GLES itself.
+        for dll in ('SDL3.dll','libEGL.dll','libGLESv2.dll'):
+            if (a.mingw_root/'bin'/dll).is_file():
+                shutil.copy2(a.mingw_root/'bin'/dll,stage/dll)
         stage_windows_dependencies(stage, a.mingw_root)
     notices=[sys.executable,Path(__file__).with_name('collect_licenses.py'),engine,a.ui or ROOT/'recomp-ui',stage/'licenses','--title-root',ROOT,'--build-dir',build,'--shipped-dir',stage,'--cache-dir',build/'release-license-cache']
     if windows: notices+=['--mingw',a.mingw_root]

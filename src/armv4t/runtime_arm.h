@@ -300,6 +300,11 @@ void runtime_register_native_ram_templates(
 // Native program selection/reset releases the prior spans and bindings.
 int runtime_bind_native_ram_image(const uint8_t* image, uint32_t size,
                                   const char* verified_sha1);
+// Fork: the game accepts alternative dumps of the same cart (No-Intro header,
+// Spanish text translation) whose guarded source spans are byte-identical to
+// the primary image. When set, binding accepts an image of another size and
+// identity; every span is still range-checked and copied from the image.
+extern int g_runtime_ram_bind_accept_alias;
 extern GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_native_ram_base;
 int runtime_native_ram_instruction_matches(uint32_t pc, uint32_t opcode,
                                            uint32_t size);

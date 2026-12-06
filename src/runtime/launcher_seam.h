@@ -1097,7 +1097,7 @@ inline int gbarecomp_launcher_preboot(std::vector<std::string>& args,
         gi.rom_filter_desc = "GBA ROM or ZIP, RAR, 7z archive";
         gi.rom_read = &gbarecomp_seam::read_launcher_rom;
         gi.rom_read_free = &gbarecomp_seam::free_launcher_rom;
-        gi.rom_read_ctx = const_cast<char*>(launcher_source_sha1);
+        gi.rom_read_ctx = const_cast<char*>(primary_sha1);
     }
 #endif
     gi.widescreen_supported = opts.launcher_expose_widescreen &&

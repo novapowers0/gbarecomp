@@ -1360,6 +1360,8 @@ extern "C" void runtime_select_native_program(const RuntimeNativeProgram* progra
     reset_native_ram_binding(ram);
 }
 
+extern "C" int g_runtime_ram_bind_accept_alias = 0;
+
 extern "C" int runtime_bind_native_ram_image(const uint8_t* image, uint32_t size,
                                              const char* verified_sha1) try {
     const auto& ram = g_selected_native_program ? *g_selected_native_program : g_original_ram_program;
@@ -1380,8 +1382,10 @@ extern "C" int runtime_bind_native_ram_image(const uint8_t* image, uint32_t size
             }
             continue;
         }
-        if (!image || !verified_sha1 || !t.source_image_sha1 || !t.size ||
-            size != t.source_image_size || std::strcmp(verified_sha1, t.source_image_sha1) != 0 ||
+        const bool identity_ok = g_runtime_ram_bind_accept_alias ||
+            (size == t.source_image_size &&
+             std::strcmp(verified_sha1 ? verified_sha1 : "", t.source_image_sha1 ? t.source_image_sha1 : "") == 0);
+        if (!image || !verified_sha1 || !t.source_image_sha1 || !t.size || !identity_ok ||
             t.source_offset > size || t.size > size - t.source_offset ||
             (t.initializer_word_count && !t.initializer_words)) {
             complete = false;

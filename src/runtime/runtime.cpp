@@ -1324,23 +1324,6 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             }
             continue;
         }
-        if (s == "--audio-freq") {
-            const char* v = need_value("--audio-freq");
-            if (!v) return false;
-            if (!parse_int(v, &args->audio_freq) ||
-                (args->audio_freq != 0 &&
-                 (args->audio_freq < 8000 || args->audio_freq > 192000))) {
-                if (err) *err = "invalid --audio-freq value (expected 8000..192000 or 0)";
-                return false;
-            }
-            continue;
-        }
-        if (s == "--audio-shadow") {
-            const char* v = need_value("--audio-shadow");
-            if (!v) return false;
-            args->audio_shadow = (v[0] == '1' || v[0] == 't' || v[0] == 'T');
-            continue;
-        }
         if (s == "--integer-scale" || s == "--scanlines" || s == "--scanline-strength") {
             const char* v = need_value(s.c_str());
             if (!v) return false;
@@ -1928,10 +1911,16 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         return 1;
     }
 
-    const auto bind_native_guard_source = [](const std::vector<uint8_t>& source) {
+    const auto bind_native_guard_source = [&](const std::vector<uint8_t>& source) {
         // Hash the actual verified input at cold load, then retain an owned
         // immutable guard spans outside every writable cartridge/RAM view.
         const auto identity = gba::sha1(source.data(), source.size()).hex();
+        // Fork: an accepted alternative dump (its guarded spans were checked
+        // byte-identical to the primary image) binds the same templates.
+        g_runtime_ram_bind_accept_alias =
+            opts.builtin_rom_sha1 && identity != lower_ascii(opts.builtin_rom_sha1) &&
+            std::find(args.rom_sha1_accept.begin(), args.rom_sha1_accept.end(),
+                      identity) != args.rom_sha1_accept.end();
         if (runtime_bind_native_ram_image(source.data(), static_cast<uint32_t>(source.size()),
                                           identity.c_str())) return true;
         std::fprintf(stderr, "[gbarecomp:runtime] some compiled RAM guards are unbound; guarded functions use the counted fallback\n");
@@ -2873,7 +2862,16 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     const char* input_record_env = std::getenv("GBARECOMP_INPUT_RECORD");
     const char* input_replay_env = std::getenv("GBARECOMP_INPUT_REPLAY");
     const bool input_record_requested = input_record_env && input_record_env[0];
-    const bool input_replay_requested = input_replay_env && input_replay_env[0];
+    std::vector<gbarecomp::capture::InputEvent> capture_script;
+    if (!gbarecomp::capture::load_script(&capture_script)) {
+        runtime_shutdown();
+        return 1;
+    }
+    gbarecomp::capture::set_png_writer(&write_png);
+    const bool capture_script_requested = !capture_script.empty();
+    const bool input_replay_requested =
+        (input_replay_env && input_replay_env[0]) || capture_script_requested;
+    uint64_t input_replay_base = 0;  // capture scripts count from the first run frame
     if (input_record_requested && input_replay_requested) {
         std::fprintf(stderr,
                      "[gbarecomp:runtime] GBARECOMP_INPUT_RECORD and "
@@ -2904,7 +2902,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 
     std::vector<InputTraceEvent> input_replay_events;
     std::size_t input_replay_index = 0;
-    if (input_replay_requested) {
+    if (capture_script_requested) {
+        for (const auto& e : capture_script)
+            input_replay_events.push_back({e.frame, e.keyinput});
+    } else if (input_replay_requested) {
         std::ifstream replay(input_replay_env);
         if (!replay) {
             std::fprintf(stderr,
@@ -2952,7 +2953,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 
     auto apply_input_replay = [&]() {
         if (!input_replay_requested) return;
-        const uint64_t frame = ppu.frame_count();
+        const uint64_t frame = ppu.frame_count() - input_replay_base;
         while (input_replay_index + 1 < input_replay_events.size() &&
                input_replay_events[input_replay_index + 1].frame <= frame) {
             ++input_replay_index;

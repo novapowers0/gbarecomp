@@ -321,7 +321,10 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
     // catalog/schema mismatch cannot partially mutate guest state.
     const bool active_mod_catalog = ctx.mod_state && ctx.mod_state->size() != 0;
     auto mods_it = sections.find(TAG_MODS);
-    if (active_mod_catalog && mods_it == sections.end()) {
+    // Fork: v2/v6 states predate this catalog's state providers; loading one
+    // leaves the providers' current state in place, as those builds did.
+    if (active_mod_catalog && mods_it == sections.end() &&
+        !legacy_v2 && !legacy_v6) {
         if (err) *err = "snapshot: missing MODS section for active mod catalog";
         return false;
     }
