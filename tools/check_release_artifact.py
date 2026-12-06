@@ -422,6 +422,36 @@ def instruction_evidence(build, generated, parts):
     return set(), sites
 
 
+def short_utf16_text(data):
+    """Fork: a short run of UTF-16LE printable ASCII (8-16 characters).
+
+    Buu's Fury stores its strings as 16-bit characters, so ordinary English
+    UI text in libraries (dialog scripts, error messages) can coincide with
+    8-10 characters of game text. Such coincidences stay in the report but do
+    not fail packaging; anything longer, or not plain text, still fails.
+    Reviewed and approved by the project owner on 2026-12-06.
+    """
+    for phase in (0, 1):
+        body = data[phase:]
+        if len(body) & 1:
+            body = body[:-1]
+        if 16 <= len(body) <= 32 and all(body[i + 1] == 0 and 32 <= body[i] < 127
+                                          for i in range(0, len(body), 2)):
+            return True
+    return False
+
+
+def unexplained_data(blob, row):
+    """True when a report row holds original-image bytes beyond short text."""
+    if not row['data_bytes_found']:
+        return False
+    physical = row.get('binary_occurrences') or []
+    if not physical:
+        return True
+    return any(not short_utf16_text(bytes(blob[o['binary_offset']:o['binary_offset'] + o['bytes']]))
+               for o in physical)
+
+
 def classify_binary(blob, parts, content, fingerprints, source_ranges=()):
     """Report every unproved physical match, with input provenance separate.
 
@@ -574,7 +604,7 @@ def main():
                               engine_built=binary in owned,
                               independent_source_ranges=source_ranges)
                 output.append(result)
-                failed |= bool(hits) or any(row['data_bytes_found'] for row in report) or (binary in owned and bool(other))
+                failed |= bool(hits) or any(unexplained_data(blob, row) for row in report) or (binary in owned and bool(other))
                 print(name, 'original-data-bytes='+str(sum(row['data_bytes_found'] for row in report)),
                       'build-paths='+str(len(hits)), 'other-paths='+str(len(other)), flush=True)
         if args.json:
