@@ -435,8 +435,11 @@ def short_utf16_text(data):
         body = data[phase:]
         if len(body) & 1:
             body = body[:-1]
-        if 16 <= len(body) <= 32 and all(body[i + 1] == 0 and 32 <= body[i] < 127
-                                          for i in range(0, len(body), 2)):
+        units = [(body[i], body[i + 1]) for i in range(0, len(body), 2)]
+        # NUL units are string terminators/padding next to the text.
+        if (16 <= len(body) <= 32 and all(hi == 0 and (lo == 0 or 32 <= lo < 127)
+                                          for lo, hi in units)
+                and sum(1 for lo, _ in units if lo) >= 6):
             return True
     return False
 
