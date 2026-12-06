@@ -35,23 +35,36 @@ GbaBus* g_wait_table_owner = nullptr;
 GbaBus::GbaBus() {
     io_dispatch_.set_audio(&audio_);
     waits_reset(*waits_);
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    enable_draw_memory();
+#endif
 }
 GbaBus::~GbaBus() {
     if (g_wait_table_owner == this) g_wait_table_owner = nullptr;
+    const auto& audio = mp2k_native_audit_;
+    std::fprintf(stderr, "[GBA-PATH-AUDIT] mp2k_calls=%llu mp2k_native=%llu guest_family=%llu "
+        "guest_bytes=%llu guest_window=%llu guest_input=%llu\n",
+        (unsigned long long)audio.calls, (unsigned long long)audio.native,
+        (unsigned long long)audio.guest_family, (unsigned long long)audio.guest_bytes,
+        (unsigned long long)audio.guest_window, (unsigned long long)audio.guest_input);
 }
 
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
 bool GbaBus::enable_draw_memory() {
-    if (draw_vram_alias_exposed_ || write_observer_) return false;
     if (!draw_memory_) draw_memory_ = std::make_unique<GbaDrawMemory>();
     return true;
 }
 void GbaBus::disable_draw_memory() { draw_memory_.reset(); }
 bool GbaBus::draw_memory_supported() const {
-    return draw_memory_ && !draw_vram_alias_exposed_ && !write_observer_;
+    return bool(draw_memory_);
 }
 GbaDrawMemory* GbaBus::draw_memory() {
-    return draw_memory_supported() ? draw_memory_.get() : nullptr;
+    // Raw mod/debug aliases may write without the bus chokepoint. Inspect all
+    // blocks at the next real raster observation; retain the same native
+    // consumer instead of silently returning to the old compositor.
+    if (draw_memory_ && (draw_vram_alias_exposed_ || write_observer_))
+        draw_memory_->mark(0, GbaDrawMemory::kVramBytes);
+    return draw_memory_.get();
 }
 void GbaBus::invalidate_draw_memory() {
     if (draw_memory_) draw_memory_->invalidate();
@@ -81,6 +94,7 @@ void GbaBus::serialize(gbarecomp::debug::SnapshotWriter& w) const {
     w.u32(memctl_);
     w.u32(waits_->n16[0x2]);
     w.u32(waits_->last_prefetched_pc);
+    w.u32(bios_prefetch_);
 }
 
 void GbaBus::deserialize(gbarecomp::debug::SnapshotReader& r) {
@@ -113,6 +127,7 @@ void GbaBus::deserialize(gbarecomp::debug::SnapshotReader& r) {
             waits_->n16[0x2] = static_cast<uint8_t>(ewram_wait);
         waits_->last_prefetched_pc = r.u32();
     }
+    bios_prefetch_ = r.remaining() ? r.u32() : 0u;
     refresh_waitstates();
 }
 
@@ -215,7 +230,21 @@ bool is_eeprom_addr(uint32_t addr, const GbaSave& save) {
 // fetching from — never recurse through the bus accessors.
 uint32_t GbaBus::prefetch_word(uint32_t pc, bool thumb) const {
     auto code32 = [&](uint32_t a) -> uint32_t {
-        if (a < 0x00004000u) return bios_ ? bios_->read32(a & 0x3FFFu) : 0u;
+        if (a < 0x00004000u) {
+            if (bios_) return bios_->read32(a);
+            if (!native_bios_) return 0u;
+            // ARM pipeline words observable at host-native firmware boundaries.
+            // See GBATEK, Reading from BIOS Memory. These are bus data only.
+            switch (a) {
+            case 0x0E4u: return 0xE129F000u;  // cartridge handoff
+            case 0x13Cu: return 0xE25EF004u;  // IRQ callback entry
+            case 0x144u: return 0xE55EC002u;  // IRQ return
+            case 0x190u: return 0xE3A02004u;  // SWI return
+            case 0x1BCu: return 0x03007FA0u;  // parked Halt
+            case 0x350u: return 0xE8BD4010u;  // parked interrupt wait
+            default: return bios_prefetch_;
+            }
+        }
         if (rom_ && a >= 0x08000000u && a < 0x0E000000u) {
             std::size_t o = (a - 0x08000000u) & 0x01FFFFFFu;
             std::size_t physical = 0;

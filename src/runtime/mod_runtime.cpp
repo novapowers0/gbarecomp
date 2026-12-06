@@ -1,8 +1,12 @@
+#include <recomp_mod/archive.hpp>
 #include "mod_runtime.h"
+#include "rom_input.h"
 #include "gba_high_resolution.h"
 #include "codebreaker.h"
 #include "mod_function_hooks.h"
 #include "asset_picker.h"
+#include "diagnostic_replay_setting.h"
+#include "mod_diagnostics.h"
 
 #include "../gba/crc32.h"
 #include "../gba/foreign_presentation_internal.h"
@@ -22,10 +26,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -35,6 +42,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -188,6 +196,7 @@ std::vector<GBAModActivationCallback>& reset_callbacks() {
 
 struct Runtime {
     fs::path root;
+    fs::path state_root;
     std::string game_id;
     // Every accepted ROM SHA-1 (primary + alternative dumps).
     std::vector<std::string> rom_sha1s;
@@ -865,7 +874,8 @@ RequiredAssetPickerSpec required_asset_spec(const RequiredAsset& asset) {
     result.dialog_filter = asset.name + " (" + patterns.str() + ")";
     result.dialog_filter.push_back('\0');
     result.dialog_filter += patterns.str();
-    result.dialog_filter += "\0All Files (*.*)\0*.*\0";
+    constexpr char all_files[] = "\0All Files (*.*)\0*.*\0";
+    result.dialog_filter.append(all_files, sizeof(all_files) - 1);
     result.dialog_title = "Select " + asset.name;
     result.spec.cache_filename = "";
     result.spec.expected_size = static_cast<size_t>(asset.expected_size);
@@ -1020,7 +1030,7 @@ bool scan(Runtime& runtime, std::string* error) {
 
 bool load_state(Runtime& runtime, std::string* error) {
     runtime.selections.clear();
-    const fs::path path = runtime.root / "state.toml";
+    const fs::path path = runtime.state_root / "state.toml";
     if (!fs::exists(path)) return true;
     std::ifstream file(path);
     if (!file) {
@@ -1124,7 +1134,7 @@ std::string quote_toml(const std::string& value) {
 
 bool save_state(Runtime& runtime, std::string* error) {
     std::error_code ec;
-    fs::create_directories(runtime.root, ec);
+    fs::create_directories(runtime.state_root, ec);
     // Unique temp per process: concurrent launches (parallel harnesses,
     // multiple instances) publish the same derived state. A shared temp name
     // let one process's rename consume another's file (ENOENT), whose retry
@@ -1136,8 +1146,8 @@ bool save_state(Runtime& runtime, std::string* error) {
     const auto publish_pid = static_cast<unsigned long long>(::getpid());
 #endif
     const fs::path temp =
-        runtime.root / ("state.toml." + std::to_string(publish_pid) + ".tmp");
-    const fs::path output = runtime.root / "state.toml";
+        runtime.state_root / ("state.toml." + std::to_string(publish_pid) + ".tmp");
+    const fs::path output = runtime.state_root / "state.toml";
     std::ofstream file(temp, std::ios::trunc);
     if (!file) {
         set_error(error, "cannot write mod state");
@@ -1189,6 +1199,38 @@ bool save_state(Runtime& runtime, std::string* error) {
     return true;
 }
 
+const Package* diagnostic_replay_package(Runtime& runtime) {
+    const Package* package = selected_package(runtime, kDiagnosticReplayPackage);
+    return package && target_matches(*package, runtime) &&
+        find_feature(*package, kDiagnosticReplayFeature) ? package : nullptr;
+}
+
+std::optional<bool> legacy_diagnostic_replay_selection(const Runtime& runtime) {
+    const auto package = runtime.selections.find("gba.diagnostics");
+    if (package == runtime.selections.end()) return std::nullopt;
+    const auto feature = package->second.features.find("recording");
+    if (feature == package->second.features.end() || !feature->second.has_enabled)
+        return std::nullopt;
+    return feature->second.enabled;
+}
+
+bool import_legacy_diagnostic_replay(Runtime& runtime, std::string* error) {
+    const Package* package = diagnostic_replay_package(runtime);
+    if (!package) return true;
+    auto& selection = package_selection(runtime, *package)
+        .features[kDiagnosticReplayFeature];
+    if (selection.has_enabled) return true;
+    // An explicit package choice takes precedence over the older config fallback.
+    auto legacy = legacy_diagnostic_replay_selection(runtime);
+    if (!legacy.has_value())
+        legacy = diagnostic_replay_saved_setting(
+            (runtime.state_root.parent_path() / "config.ini").string());
+    if (!legacy.has_value()) return true;
+    selection.enabled = *legacy;
+    selection.has_enabled = true;
+    return save_state(runtime, error);
+}
+
 bool read_file(const fs::path& path, std::vector<uint8_t>& out,
                std::string* error) {
     std::ifstream in(path, std::ios::binary);
@@ -1211,395 +1253,117 @@ bool read_file(const fs::path& path, std::vector<uint8_t>& out,
     return true;
 }
 
-uint16_t le16(const uint8_t* p) {
-    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+constexpr const char* kAssetWorkspaceOwner = ".gbarecomp-asset-owner-v1";
+
+uint64_t asset_workspace_pid() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<uint64_t>(getpid());
+#endif
 }
 
-uint32_t le32(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+bool asset_workspace_process_dead(uint64_t pid) {
+    if (!pid || pid > 0x7fffffffu) return false;
+#ifdef _WIN32
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER;
+    const bool exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    return exited;
+#else
+    return kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH;
+#endif
 }
 
-struct ZipEntry {
-    std::string name;
-    uint16_t method = 0;
-    uint32_t crc = 0;
-    uint32_t compressed_size = 0;
-    uint32_t size = 0;
-    uint32_t local_offset = 0;
-    bool directory = false;
-};
-
-bool safe_archive_name(const std::string& name) {
-    if (name.empty() || name.size() > 512 ||
-        name[0] == '/' || name[0] == '\\')
-        return false;
-    if (name.size() >= 2 &&
-        std::isalpha((unsigned char)name[0]) && name[1] == ':')
-        return false;
-    const fs::path path = fs::path(name).lexically_normal();
-    for (const auto& part : path) {
-        const std::string text = part.string();
-        if (text == ".." || text == "." || text.empty()) return false;
-    }
-    return true;
-}
-
-bool parse_zip(const std::vector<uint8_t>& bytes,
-               std::vector<ZipEntry>& entries, std::string* error) {
-    if (bytes.size() < 22) {
-        set_error(error, "not a ZIP archive");
-        return false;
-    }
-    size_t eocd = std::string::npos;
-    const size_t floor = bytes.size() > 65557 ? bytes.size() - 65557 : 0;
-    for (size_t pos = bytes.size() - 22;; --pos) {
-        if (le32(bytes.data() + pos) == 0x06054b50u) {
-            eocd = pos;
-            break;
-        }
-        if (pos == floor) break;
-    }
-    if (eocd == std::string::npos) {
-        set_error(error, "ZIP end record is missing");
-        return false;
-    }
-    const uint16_t count = le16(bytes.data() + eocd + 10);
-    const uint32_t central_size = le32(bytes.data() + eocd + 12);
-    const uint32_t central_offset = le32(bytes.data() + eocd + 16);
-    if (count > kMaxArchiveFiles ||
-        (uint64_t)central_offset + central_size > bytes.size()) {
-        set_error(error, "ZIP central directory is invalid");
-        return false;
-    }
-    size_t at = central_offset;
-    uint64_t expanded = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (at + 46 > bytes.size() ||
-            le32(bytes.data() + at) != 0x02014b50u) {
-            set_error(error, "ZIP entry record is invalid");
-            return false;
-        }
-        const uint16_t flags = le16(bytes.data() + at + 8);
-        ZipEntry entry;
-        entry.method = le16(bytes.data() + at + 10);
-        entry.crc = le32(bytes.data() + at + 16);
-        entry.compressed_size = le32(bytes.data() + at + 20);
-        entry.size = le32(bytes.data() + at + 24);
-        const uint16_t name_len = le16(bytes.data() + at + 28);
-        const uint16_t extra_len = le16(bytes.data() + at + 30);
-        const uint16_t comment_len = le16(bytes.data() + at + 32);
-        entry.local_offset = le32(bytes.data() + at + 42);
-        if ((flags & 1u) || (entry.method != 0 && entry.method != 8)) {
-            set_error(error, (flags & 1u)
-                ? "encrypted ZIP entries are not supported"
-                : "ZIP compression method is not supported");
-            return false;
-        }
-        if (at + 46ull + name_len + extra_len + comment_len > bytes.size()) {
-            set_error(error, "ZIP entry name is truncated");
-            return false;
-        }
-        entry.name.assign((const char*)bytes.data() + at + 46, name_len);
-        std::replace(entry.name.begin(), entry.name.end(), '\\', '/');
-        entry.directory = !entry.name.empty() && entry.name.back() == '/';
-        const std::string checked = entry.directory
-            ? entry.name.substr(0, entry.name.size() - 1) : entry.name;
-        if (!safe_archive_name(checked)) {
-            set_error(error, "unsafe ZIP path: " + entry.name);
-            return false;
-        }
-        expanded += entry.size;
-        if (expanded > kMaxArchiveBytes) {
-            set_error(error, "expanded archive exceeds the size limit");
-            return false;
-        }
-        entries.push_back(std::move(entry));
-        at += 46ull + name_len + extra_len + comment_len;
-    }
-    return true;
-}
-
-struct DeflateBits {
-    const uint8_t* at = nullptr;
-    const uint8_t* end = nullptr;
-    uint64_t hold = 0;
-    unsigned bits = 0;
-
-    bool read(unsigned count, uint32_t& out) {
-        while (bits < count) {
-            if (at == end) return false;
-            hold |= (uint64_t)*at++ << bits;
-            bits += 8;
-        }
-        out = count == 32 ? (uint32_t)hold :
-              (uint32_t)(hold & ((1ull << count) - 1));
-        hold >>= count;
-        bits -= count;
-        return true;
-    }
-    void align_byte() {
-        const unsigned drop = bits & 7u;
-        hold >>= drop;
-        bits -= drop;
-    }
-};
-
-struct DeflateHuffman {
-    std::array<uint16_t, 16> count{};
-    std::vector<uint16_t> symbols;
-};
-
-bool build_huffman(const std::vector<uint8_t>& lengths,
-                   DeflateHuffman& out) {
-    out = {};
-    for (uint8_t length : lengths) {
-        if (length > 15) return false;
-        out.count[length]++;
-    }
-    if (out.count[0] == lengths.size()) return false;
-    int left = 1;
-    for (int length = 1; length <= 15; ++length) {
-        left <<= 1;
-        left -= out.count[(size_t)length];
-        if (left < 0) return false;
-    }
-    std::array<uint16_t, 16> offsets{};
-    for (size_t length = 1; length < 15; ++length)
-        offsets[length + 1] = offsets[length] + out.count[length];
-    out.symbols.resize(lengths.size() - out.count[0]);
-    for (uint16_t symbol = 0; symbol < lengths.size(); ++symbol)
-        if (lengths[symbol])
-            out.symbols[offsets[lengths[symbol]]++] = symbol;
-    return true;
-}
-
-bool decode_symbol(DeflateBits& bits, const DeflateHuffman& table,
-                   uint16_t& symbol) {
-    uint32_t code = 0;
-    uint32_t first = 0;
-    uint32_t index = 0;
-    for (uint32_t length = 1; length <= 15; ++length) {
-        uint32_t bit = 0;
-        if (!bits.read(1, bit)) return false;
-        code |= bit;
-        const uint32_t count = table.count[length];
-        if (code < first + count) {
-            const uint32_t slot = index + code - first;
-            if (slot >= table.symbols.size()) return false;
-            symbol = table.symbols[slot];
-            return true;
-        }
-        index += count;
-        first = (first + count) << 1;
-        code <<= 1;
-    }
+bool asset_workspace_link(const fs::path& path) {
+    std::error_code ec;
+    if (fs::is_symlink(fs::symlink_status(path, ec)) || ec) return true;
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+#endif
     return false;
 }
 
-bool inflate_deflate(const uint8_t* data, size_t size, size_t expected,
-                     std::vector<uint8_t>& out) {
-    static const uint16_t length_base[29] = {
-        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,
-        115,131,163,195,227,258};
-    static const uint8_t length_extra[29] = {
-        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
-    static const uint16_t distance_base[30] = {
-        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,
-        1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
-    static const uint8_t distance_extra[30] = {
-        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,
-        12,12,13,13};
-    DeflateBits input{data, data + size};
-    out.clear();
-    out.reserve(expected);
-    bool final = false;
-    while (!final) {
-        uint32_t final_bit = 0;
-        uint32_t type = 0;
-        if (!input.read(1, final_bit) || !input.read(2, type)) return false;
-        final = final_bit != 0;
-        if (type == 0) {
-            input.align_byte();
-            uint32_t length = 0;
-            uint32_t complement = 0;
-            if (!input.read(16, length) || !input.read(16, complement) ||
-                (length ^ 0xffffu) != complement ||
-                out.size() + length > expected)
-                return false;
-            for (uint32_t i = 0; i < length; ++i) {
-                uint32_t byte = 0;
-                if (!input.read(8, byte)) return false;
-                out.push_back((uint8_t)byte);
-            }
-            continue;
-        }
-        if (type == 3) return false;
-        std::vector<uint8_t> literal_lengths;
-        std::vector<uint8_t> distance_lengths;
-        if (type == 1) {
-            literal_lengths.resize(288);
-            for (size_t i = 0; i <= 143; ++i) literal_lengths[i] = 8;
-            for (size_t i = 144; i <= 255; ++i) literal_lengths[i] = 9;
-            for (size_t i = 256; i <= 279; ++i) literal_lengths[i] = 7;
-            for (size_t i = 280; i <= 287; ++i) literal_lengths[i] = 8;
-            distance_lengths.assign(32, 5);
-        } else {
-            uint32_t hlit = 0;
-            uint32_t hdist = 0;
-            uint32_t hclen = 0;
-            if (!input.read(5, hlit) || !input.read(5, hdist) ||
-                !input.read(4, hclen))
-                return false;
-            hlit += 257;
-            hdist += 1;
-            hclen += 4;
-            static const uint8_t order[19] =
-                {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
-            std::vector<uint8_t> code_lengths(19, 0);
-            for (uint32_t i = 0; i < hclen; ++i) {
-                uint32_t value = 0;
-                if (!input.read(3, value)) return false;
-                code_lengths[order[i]] = (uint8_t)value;
-            }
-            DeflateHuffman code_table;
-            if (!build_huffman(code_lengths, code_table)) return false;
-            std::vector<uint8_t> lengths;
-            lengths.reserve(hlit + hdist);
-            while (lengths.size() < hlit + hdist) {
-                uint16_t symbol = 0;
-                if (!decode_symbol(input, code_table, symbol)) return false;
-                if (symbol <= 15) {
-                    lengths.push_back((uint8_t)symbol);
-                    continue;
-                }
-                uint32_t repeat = 0;
-                uint32_t extra = 0;
-                uint8_t value = 0;
-                if (symbol == 16) {
-                    if (lengths.empty() || !input.read(2, extra)) return false;
-                    repeat = extra + 3;
-                    value = lengths.back();
-                } else if (symbol == 17) {
-                    if (!input.read(3, extra)) return false;
-                    repeat = extra + 3;
-                } else if (symbol == 18) {
-                    if (!input.read(7, extra)) return false;
-                    repeat = extra + 11;
-                } else {
-                    return false;
-                }
-                if (lengths.size() + repeat > hlit + hdist) return false;
-                lengths.insert(lengths.end(), repeat, value);
-            }
-            literal_lengths.assign(lengths.begin(), lengths.begin() + hlit);
-            distance_lengths.assign(lengths.begin() + hlit, lengths.end());
-        }
-        DeflateHuffman literals;
-        DeflateHuffman distances;
-        if (!build_huffman(literal_lengths, literals) ||
-            !build_huffman(distance_lengths, distances))
-            return false;
-        for (;;) {
-            uint16_t symbol = 0;
-            if (!decode_symbol(input, literals, symbol)) return false;
-            if (symbol < 256) {
-                if (out.size() >= expected) return false;
-                out.push_back((uint8_t)symbol);
-                continue;
-            }
-            if (symbol == 256) break;
-            if (symbol < 257 || symbol > 285) return false;
-            const unsigned length_index = symbol - 257;
-            uint32_t extra = 0;
-            if (!input.read(length_extra[length_index], extra)) return false;
-            const size_t length = length_base[length_index] + extra;
-            uint16_t distance_symbol = 0;
-            if (!decode_symbol(input, distances, distance_symbol) ||
-                distance_symbol >= 30)
-                return false;
-            if (!input.read(distance_extra[distance_symbol], extra)) return false;
-            const size_t distance = distance_base[distance_symbol] + extra;
-            if (distance == 0 || distance > out.size() ||
-                out.size() + length > expected)
-                return false;
-            for (size_t i = 0; i < length; ++i)
-                out.push_back(out[out.size() - distance]);
-        }
-    }
-    return out.size() == expected;
+bool asset_workspace_member(const std::string& name) try {
+    if (name.empty() || name.size() > 1024 || name.find('\\') != std::string::npos ||
+        name.find(':') != std::string::npos ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; })) return false;
+    const auto path = fs::u8path(name);
+    if (path.has_root_path() || path == kAssetWorkspaceOwner) return false;
+    for (const auto& part : path)
+        if (part == "." || part == ".." || part == ".git" || part.empty()) return false;
+    return true;
+} catch (const std::exception&) {
+    return false;
 }
 
-bool extract_zip(const std::vector<uint8_t>& bytes,
-                 const std::vector<ZipEntry>& entries,
-                 const fs::path& target, std::string* error) {
+// The marker registers the only file this exclusive workspace may receive.
+// A partial extraction is still ours; extra files or links revoke cleanup.
+bool remove_asset_workspace(const fs::path& root, const fs::path& path, bool current_process) try {
     std::error_code ec;
-    fs::create_directories(target, ec);
-    if (ec) {
-        set_error(error, "cannot create staging directory: " + ec.message());
-        return false;
+    const auto canonical_root = fs::weakly_canonical(root, ec);
+    if (ec || asset_workspace_link(path) || !fs::is_directory(path, ec) || ec) return false;
+    if (fs::weakly_canonical(path.parent_path(), ec) != canonical_root || ec) return false;
+    const auto owner = path / kAssetWorkspaceOwner;
+    if (asset_workspace_link(owner) || !fs::is_regular_file(owner, ec) || ec ||
+        fs::file_size(owner, ec) > 4096 || ec || fs::hard_link_count(owner, ec) != 1 || ec) return false;
+    std::string magic, member;
+    uint64_t pid = 0, maximum = 0;
+    {
+        std::ifstream marker(owner, std::ios::binary);
+        if (!(marker >> magic >> pid >> maximum >> std::quoted(member)) ||
+            magic != "gbarecomp-asset-read-v1" || !maximum || maximum > 32u * 1024u * 1024u ||
+            !asset_workspace_member(member)) return false;
+        marker >> std::ws;
+        if (!marker.eof()) return false;
     }
-    for (const ZipEntry& entry : entries) {
-        const fs::path output = target / fs::path(entry.name);
-        if (entry.directory) {
-            fs::create_directories(output, ec);
-            if (ec) {
-                set_error(error, "cannot create archive directory: " +
-                                 ec.message());
-                return false;
-            }
-            continue;
-        }
-        if ((uint64_t)entry.local_offset + 30 > bytes.size() ||
-            le32(bytes.data() + entry.local_offset) != 0x04034b50u) {
-            set_error(error, "ZIP local entry is invalid");
-            return false;
-        }
-        const uint16_t name_len =
-            le16(bytes.data() + entry.local_offset + 26);
-        const uint16_t extra_len =
-            le16(bytes.data() + entry.local_offset + 28);
-        const uint64_t data_at =
-            (uint64_t)entry.local_offset + 30 + name_len + extra_len;
-        if (data_at + entry.compressed_size > bytes.size()) {
-            set_error(error, "ZIP entry payload is invalid");
-            return false;
-        }
-        const uint8_t* compressed = bytes.data() + data_at;
-        std::vector<uint8_t> expanded;
-        const uint8_t* data = compressed;
-        if (entry.method == 0) {
-            if (entry.compressed_size != entry.size) {
-                set_error(error, "stored ZIP entry has inconsistent size");
-                return false;
-            }
-        } else {
-            if (!inflate_deflate(compressed, entry.compressed_size,
-                                 entry.size, expanded)) {
-                set_error(error, "cannot inflate ZIP entry: " + entry.name);
-                return false;
-            }
-            data = expanded.data();
-        }
-        if (gba::crc32(data, entry.size) != entry.crc) {
-            set_error(error, "ZIP entry checksum failed: " + entry.name);
-            return false;
-        }
-        fs::create_directories(output.parent_path(), ec);
-        if (ec) {
-            set_error(error, "cannot create archive parent directory: " +
-                             ec.message());
-            return false;
-        }
-        std::ofstream file(output, std::ios::binary | std::ios::trunc);
-        if (!file || (entry.size &&
-                      !file.write((const char*)data, entry.size))) {
-            set_error(error, "cannot extract archive entry: " + entry.name);
-            return false;
-        }
+    const auto prefix = ".asset-read-v1-" + std::to_string(pid) + "-";
+    if (path.filename().native().rfind(fs::path(prefix).native(), 0) != 0 ||
+        (current_process ? pid != asset_workspace_pid() : !asset_workspace_process_dead(pid))) return false;
+    const auto input = path / fs::u8path(member);
+    std::set<fs::path> parents;
+    for (auto parent = input.parent_path(); parent != path; parent = parent.parent_path()) parents.insert(parent);
+    std::vector<fs::path> directories;
+    bool has_input = false;
+    for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto item = it->path();
+        if (asset_workspace_link(item)) return false;
+        const auto status = it->symlink_status(ec);
+        if (ec) return false;
+        if (fs::is_directory(status) && parents.count(item)) directories.push_back(item);
+        else if (fs::is_regular_file(status) && item == owner) continue;
+        else if (fs::is_regular_file(status) && item == input &&
+                 fs::file_size(item, ec) <= maximum && !ec && fs::hard_link_count(item, ec) == 1 && !ec)
+            has_input = true;
+        else return false; // Unknown files, nested repositories and special files survive.
     }
-    return true;
+    if (ec) return false;
+    if (has_input && (!fs::remove(input, ec) || ec)) return false;
+    std::sort(directories.begin(), directories.end(), [](const auto& a, const auto& b) {
+        return a.native().size() > b.native().size();
+    });
+    for (const auto& directory : directories)
+        if (!fs::remove(directory, ec) || ec) return false;
+    if (!fs::remove(owner, ec) || ec) return false;
+    return fs::remove(path, ec) && !ec;
+} catch (const std::exception&) {
+    return false; // A malformed or unreadable marker never authorizes deletion.
 }
+
+void clean_stale_asset_workspaces(const fs::path& root) {
+    std::error_code ec;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        // Legacy unmarked directories have no ownership proof and stay intact.
+        if (it->path().filename().native().rfind(fs::path(".asset-read-v1-").native(), 0) == 0)
+            remove_asset_workspace(root, it->path(), false);
+    }
+}
+
+using ZipEntry = recomp::mods::ZipEntry;
+using recomp::mods::parse_zip;
+using recomp::mods::extract_zip;
 
 bool install_archive(Runtime& runtime, const fs::path& archive,
                      std::string* installed_id,
@@ -1873,6 +1637,45 @@ int provider_commit(void*, const char* image_path) {
     return 1;
 }
 
+int provider_commit_netplay(void*, const char*) {
+    Runtime& runtime = state();
+    Runtime saved;
+    saved.root = runtime.root;
+    saved.state_root = runtime.state_root;
+    if (!load_state(saved, &runtime.error)) return 0;
+    // Only the host recording choice may be committed from a vanilla lobby.
+    // Staged presentation/gameplay choices must not overwrite offline choices.
+    if (const Package* package = diagnostic_replay_package(runtime)) {
+        const auto& choice = package_selection(runtime, *package)
+            .features[kDiagnosticReplayFeature];
+        if (choice.has_enabled) {
+            auto& destination = saved.selections[kDiagnosticReplayPackage];
+            auto& feature = destination.features[kDiagnosticReplayFeature];
+            const bool changed = !feature.has_enabled ||
+                feature.enabled != choice.enabled;
+            if (destination.version.empty()) destination.version = package->version;
+            feature.enabled = choice.enabled;
+            feature.has_enabled = true;
+            if (changed && !save_state(saved, &runtime.error)) return 0;
+        }
+    }
+    runtime.selections = std::move(saved.selections);
+    runtime.committed = {};
+    runtime.committed_options.clear();
+    runtime.committed_asset_paths.clear();
+    runtime.committed_cheats.clear();
+    runtime.adaptive_view_enabled = false;
+    runtime.internal_resolution = 0;
+    runtime.view_width = 0;
+    runtime.diagnostic_replay_enabled =
+        mod_runtime_saved_diagnostic_replay_enabled(runtime.state_root);
+    gba_mod_disable_all_function_hooks();
+    gba_mod_audio_reset();
+    gba::foreign_presentation_internal::clear();
+    runtime.error.clear();
+    return 1;
+}
+
 const char* provider_error(void*) {
     return state().error.c_str();
 }
@@ -2010,6 +1813,96 @@ int provider_diagnostic_count(void*, const char* package_id,
         });
 }
 
+int provider_resource_count(void*, const char* package_id,
+                            const char* feature_id) {
+    if (!package_id || !feature_id) return 0;
+    const Package* package = selected_package(state(), package_id);
+    if (!package || !target_matches(*package, state()) ||
+        !find_feature(*package, feature_id)) return 0;
+    return (int)std::count_if(package->required_assets.begin(),
+        package->required_assets.end(), [&](const RequiredAsset& asset) {
+            return asset.feature_id == feature_id;
+        });
+}
+
+int provider_resource_get(void*, const char* package_id,
+                          const char* feature_id, int index,
+                          RecompLauncherCModResource* out) {
+    if (!out || index < 0 ||
+        !provider_resource_count(nullptr, package_id, feature_id)) return 0;
+    const Package& package = *selected_package(state(), package_id);
+    for (const RequiredAsset& asset : package.required_assets) {
+        if (asset.feature_id != feature_id || index-- != 0) continue;
+        std::memset(out, 0, sizeof(*out));
+        copy_text(out->id, asset.id);
+        copy_text(out->label, asset.name);
+        copy_text(out->description, asset.purpose);
+        copy_text(out->file_description, asset.name);
+        std::string patterns;
+        for (const std::string& extension : asset.extensions) {
+            if (!patterns.empty()) patterns += ',';
+            patterns += "*." + extension;
+        }
+        copy_text(out->file_patterns, patterns);
+        copy_text(out->format, "file");
+        out->required = 1;
+        const auto& paths = package_selection(state(), package).asset_paths;
+        const auto path = paths.find(asset.id);
+        if (path != paths.end()) copy_text(out->path, path->second);
+        const Feature& feature = *find_feature(package, feature_id);
+        // Validation runs on edits and again at commit. Getters must not hash
+        // a potentially large source file on every launcher drawing frame.
+        out->verified = out->path[0] && feature_enabled(state(), package, feature);
+        copy_text(out->status, out->path[0] ? "Selected; checked when enabled."
+                                          : "Select the required file.");
+        for (const Diagnostic& diagnostic : state().validation.diagnostics) {
+            if (diagnostic.package_id == package_id &&
+                diagnostic.feature_id == feature_id &&
+                diagnostic.resource == "asset:" + asset.id) {
+                out->verified = 0;
+                copy_text(out->status, diagnostic.message);
+            }
+        }
+        if (out->verified) copy_text(out->status, "Selected file verified.");
+        return 1;
+    }
+    return 0;
+}
+
+int provider_resource_set_path(void*, const char* package_id,
+                               const char* feature_id,
+                               const char* resource_id, const char* path) {
+    if (!resource_id || !path ||
+        !provider_resource_count(nullptr, package_id, feature_id)) return 0;
+    Runtime& runtime = state();
+    const Package& package = *selected_package(runtime, package_id);
+    for (const RequiredAsset& asset : package.required_assets) {
+        if (asset.feature_id != feature_id || asset.id != resource_id) continue;
+        if (*path) {
+            RequiredAssetPickerSpec spec = required_asset_spec(asset);
+            bind_required_asset_spec(&spec);
+            AssetResult result = validate_asset_path(path, spec.spec);
+            if (!result.ok) { runtime.error = result.error; return 0; }
+        }
+        auto& paths = package_selection(runtime, package).asset_paths;
+        const auto before = paths.find(asset.id);
+        const bool had_path = before != paths.end();
+        const std::string old_path = had_path ? before->second : std::string{};
+        if (*path) paths[asset.id] = path;
+        else paths.erase(asset.id);
+        if (!save_state(runtime, &runtime.error)) {
+            if (had_path) paths[asset.id] = old_path;
+            else paths.erase(asset.id);
+            return 0;
+        }
+        refresh_validation();
+        runtime.error.clear();
+        return 1;
+    }
+    runtime.error = "Unknown required file.";
+    return 0;
+}
+
 int provider_diagnostic_get(
     void*, const char* package_id, const char* feature_id,
     int index, RecompLauncherCModDiagnostic* out) {
@@ -2057,6 +1950,10 @@ RecompLauncherCModProvider provider = {
     provider_diagnostic_get,
     ".gbamod",
     "GBA mod package",
+    provider_commit_netplay,
+    provider_resource_count,
+    provider_resource_get,
+    provider_resource_set_path,
 };
 #endif
 
@@ -2065,7 +1962,8 @@ RecompLauncherCModProvider provider = {
 bool mod_runtime_initialize(const fs::path& root,
                             const std::string& game_id,
                             const std::vector<std::string>& rom_sha1s,
-                            std::string* error) {
+                            std::string* error,
+                            const fs::path& state_root) {
     // Reinitialization is an authorization boundary too.  A malformed or
     // rejected new catalog cannot retain a prior plugin's producer callback or
     // native-output policy while the runtime is deciding what is committed.
@@ -2078,6 +1976,7 @@ bool mod_runtime_initialize(const fs::path& root,
     runtime.committed_options.clear();
     runtime.committed_cheats.clear();
     runtime.root = root;
+    runtime.state_root = state_root.empty() ? root : state_root;
     runtime.game_id = game_id;
     runtime.rom_sha1s = rom_sha1s;
     if (game_id.empty() || rom_sha1s.empty() ||
@@ -2086,8 +1985,10 @@ bool mod_runtime_initialize(const fs::path& root,
         set_error(error, "invalid GBA mod target identity");
         return false;
     }
+    clean_stale_asset_workspaces(runtime.state_root);
     if (!scan(runtime, &runtime.error) ||
-        !load_state(runtime, &runtime.error)) {
+        !load_state(runtime, &runtime.error) ||
+        !import_legacy_diagnostic_replay(runtime, &runtime.error)) {
         set_error(error, runtime.error);
         return false;
     }
@@ -2141,7 +2042,19 @@ bool mod_runtime_commit_impl(const fs::path& rom_path, bool allow_picker,
     runtime.committed_cheats.clear();
     if (!rom_path.empty()) {
         std::string digest;
-        if (!sha1_file(rom_path, digest, &runtime.error)) {
+        if (rom_archives_available()) {
+            // The selected path can be a container. Verify the same decoded
+            // identity as the launcher/runtime, without extracting it.
+            const auto utf8 = rom_path.u8string();
+            std::vector<std::uint8_t> rom;
+            if (!read_rom_input(std::string(utf8.begin(), utf8.end()),
+                                runtime.rom_sha1s.front().c_str(), &rom, &runtime.error)) {
+                set_error(error, runtime.error);
+                return false;
+            }
+            digest = gba::sha1(rom.data(), rom.size()).hex();
+        } else if (!sha1_file(rom_path, digest, &runtime.error)) {
+            // Raw-only consumers retain the original streaming/size policy.
             set_error(error, runtime.error);
             return false;
         }
@@ -2158,6 +2071,7 @@ bool mod_runtime_commit_impl(const fs::path& rom_path, bool allow_picker,
     // Only the launcher provider's Commit action may open a picker. Normal
     // runtime/headless commits remain noninteractive and fail closed.
     if (!resolve_required_assets(runtime, allow_picker, &runtime.error)) {
+        runtime.validation = validate(runtime);
         set_error(error, runtime.error);
         return false;
     }
@@ -2206,6 +2120,21 @@ bool mod_runtime_commit(const fs::path& rom_path, std::string* error) {
     return mod_runtime_commit_impl(rom_path, false, error);
 }
 
+int mod_runtime_saved_diagnostic_replay_enabled(const fs::path& root) {
+    Runtime saved;
+    saved.root = root;
+    saved.state_root = root;
+    if (!load_state(saved, nullptr)) return -1;
+    const auto package = saved.selections.find(kDiagnosticReplayPackage);
+    if (package != saved.selections.end()) {
+        const auto feature = package->second.features.find(kDiagnosticReplayFeature);
+        if (feature != package->second.features.end() && feature->second.has_enabled)
+            return feature->second.enabled ? 1 : 0;
+    }
+    const auto legacy = legacy_diagnostic_replay_selection(saved);
+    return legacy.has_value() ? (*legacy ? 1 : 0) : -1;
+}
+
 void mod_runtime_activate_plugins() {
     Runtime& runtime = state();
     if (!runtime.initialized) return;
@@ -2238,6 +2167,13 @@ void mod_runtime_activate_plugins() {
         } close_stream_activation;
         plugin.callback();
     }
+    // Host recording has its own visible control. Apply it last so a
+    // presentation reset/activation cannot couple recording to its choice.
+    if (const Package* package = diagnostic_replay_package(runtime)) {
+        const Feature& feature = *find_feature(*package, kDiagnosticReplayFeature);
+        (void)gba_mod_set_diagnostic_replay_enabled(
+            feature_enabled(runtime, *package, feature) ? 1 : 0);
+    }
 }
 
 const RecompLauncherCModProvider* mod_runtime_launcher_provider() {
@@ -2264,6 +2200,15 @@ void mod_runtime_run_cheats(const codebreaker::Memory& memory) {
         codebreaker::run(cheat.program, memory);
 }
 
+std::vector<codebreaker::NamedProgram> mod_runtime_committed_cheat_programs() {
+    std::vector<codebreaker::NamedProgram> programs;
+    for (const auto& cheat : state().committed_cheats) {
+        const auto id = cheat.package_id + "/" + cheat.feature_id;
+        programs.push_back({id, id, cheat.program});
+    }
+    return programs;
+}
+
 const char* mod_runtime_required_asset_path(const std::string& package_id,
                                             const std::string& asset_id) {
     const Runtime& runtime = state();
@@ -2271,6 +2216,76 @@ const char* mod_runtime_required_asset_path(const std::string& package_id,
     if (package == runtime.committed_asset_paths.end()) return nullptr;
     const auto asset = package->second.find(asset_id);
     return asset == package->second.end() ? nullptr : asset->second.c_str();
+}
+
+
+bool mod_runtime_read_required_asset(const std::string& package_id,
+    const std::string& asset_id, std::vector<std::uint8_t>* bytes,
+    std::string* error, const ModAssetMember* member) {
+    const auto fail = [&](const std::string& message) { set_error(error, message); return false; };
+    if (!bytes) return fail("Missing asset byte destination");
+    const char* committed_path = mod_runtime_required_asset_path(package_id, asset_id);
+    if (!committed_path) return fail("Select the required mod input before Play");
+    Runtime& runtime = state();
+    const Package* package = selected_package(runtime, package_id);
+    if (!package) return fail("The selected mod package is unavailable");
+    const auto found = std::find_if(package->required_assets.begin(), package->required_assets.end(),
+        [&](const RequiredAsset& asset) { return asset.id == asset_id; });
+    if (found == package->required_assets.end()) return fail("The mod input is not declared by this package");
+    RequiredAssetPickerSpec spec = required_asset_spec(*found);
+    bind_required_asset_spec(&spec);
+    AssetResult checked = validate_asset_path(committed_path, spec.spec);
+    if (!checked.ok) return fail(checked.error);
+    if (!member) {
+        *bytes = std::move(checked.bytes);
+        if (error) error->clear();
+        return true;
+    }
+    if (!member->name || !*member->name || !member->sha1 || !valid_sha1(member->sha1) ||
+        !member->size || member->size > 32u * 1024u * 1024u || !asset_workspace_member(member->name))
+        return fail("Invalid required ZIP member declaration");
+    std::vector<recomp::mods::ZipEntry> entries;
+    if (!recomp::mods::parse_zip(checked.bytes, entries, error)) return false;
+    const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& item) {
+        return !item.directory && item.name == member->name;
+    });
+    if (entry == entries.end() || entry->size != member->size ||
+        std::count_if(entries.begin(), entries.end(), [&](const auto& item) {
+            return item.name == member->name;
+        }) != 1) return fail("The archive does not contain the exact required member");
+    std::error_code ec;
+    fs::create_directories(runtime.state_root, ec);
+    if (ec) return fail("Cannot create the mod input workspace: " + ec.message());
+    fs::path staging;
+    const auto nonce = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        auto candidate = runtime.state_root / (".asset-read-v1-" + std::to_string(asset_workspace_pid()) + "-" +
+            std::to_string(nonce) + "-" + std::to_string(attempt));
+        if (fs::create_directory(candidate, ec)) { staging = std::move(candidate); break; }
+        if (ec) return fail("Cannot create the mod input workspace: " + ec.message());
+    }
+    if (staging.empty()) return fail("Cannot reserve the mod input workspace");
+    {
+        std::ofstream owner(staging / kAssetWorkspaceOwner, std::ios::binary | std::ios::trunc);
+        owner << "gbarecomp-asset-read-v1 " << asset_workspace_pid() << ' ' << member->size << ' '
+              << std::quoted(member->name) << '\n';
+        owner.close();
+        if (!owner) return fail("Cannot register the mod input workspace");
+    }
+    struct Cleanup {
+        fs::path root;
+        fs::path path;
+        ~Cleanup() { remove_asset_workspace(root, path, true); }
+    } cleanup{runtime.state_root, staging};
+    // Entries are unchanged parser results; only the requested member is extracted.
+    if (!recomp::mods::extract_zip(checked.bytes, {*entry}, staging, error)) return false;
+    std::vector<std::uint8_t> decoded;
+    if (!read_file(staging / fs::u8path(member->name), decoded, error)) return false;
+    if (decoded.size() != member->size || gba::sha1(decoded.data(), decoded.size()).hex() != member->sha1)
+        return fail("The extracted mod input does not match its supported identity");
+    *bytes = std::move(decoded);
+    if (error) error->clear();
+    return true;
 }
 
 }  // namespace gbarecomp

@@ -313,17 +313,29 @@ cmake --build build
 ctest --test-dir build
 ```
 
-Fresh builds use the shared scanline HLE renderer. To select the LLE renderer,
-configure a separate build directory:
+The standalone suite registers shared-provider tests, but their targets are
+excluded from the default build. In particular, 28 provider cases report
+`Not Run` unless their executables have been built explicitly; this does not
+mean those cases passed or were deliberately skipped. The two mod-package
+Python fixtures also need their existing helper programs:
 
 ```sh
-cmake -S . -B build-lle -DGBARECOMP_SCANLINE_IMPLEMENTATION=LLE
+cmake --build build --target rmod_test rmod_qualified_api_test
 ```
 
-CMake preserves an existing build's cached choice. To switch an existing build
-to HLE, configure it with `-DGBARECOMP_SCANLINE_IMPLEMENTATION=HLE`. Ordinary-RAM
-DMA remains LLE by default. See [`docs/ENGINE_HLE_DMA.md`](docs/ENGINE_HLE_DMA.md)
-for the renderer comparison and performance evidence.
+Pixel tests use the native GPU renderer in a hidden SDL window. On Windows,
+the web packaging fixture needs MSYS2, Git or Cygwin's `bash` and `cygpath` on
+`PATH`; it does not use Windows' WSL launcher.
+
+Fresh HLE builds require native GPU graphics. Unsupported GPU startup,
+frame rendering or readback fails clearly instead of selecting a software
+renderer. The named `GBARECOMP_EXECUTION_PROFILE=lle` build retains the
+reference scanline renderer. See [shared build policy](docs/SHARED_BUILD.md)
+for the current build profiles and graphics requirements.
+
+Contiguous ordinary-RAM DMA uses the bulk copy
+(`GBARECOMP_DMA_RAM_IMPLEMENTATION=HLE`) by default. See
+[`docs/ENGINE_HLE_DMA.md`](docs/ENGINE_HLE_DMA.md) for DMA documentation.
 
 To build the self-contained Windows CLI ZIP, install Python 3.12 and
 PyInstaller, then run:
@@ -398,7 +410,7 @@ than editing generated files.
 
 For the design boundaries and accuracy rules, read
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For strict static-coverage
-acceptance, set `GBARECOMP_STRICT_STATIC=1`; the first missing static PC then
+acceptance, build with `-DGBARECOMP_EXECUTION_PROFILE=qa-stop`; the first missing static PC then
 fails loudly instead of loading or creating a healing shard.
 
 ## Public game builds

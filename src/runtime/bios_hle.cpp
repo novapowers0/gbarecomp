@@ -26,6 +26,8 @@
 // point in the low bits — another reason LLE stays the oracle.
 
 #include "bios_hle.h"
+#include "gba_bus.h"
+#include "../gba/signed_bits.h"
 
 #include "runtime_arm.h"  // g_cpu, runtime_tick, bus_read_u*/bus_write_u*
 #include "runtime_bus_bridge.h"
@@ -35,6 +37,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>  // div, abs
+
+extern "C" uint32_t g_bios_cart_started;
 
 namespace gba {
 namespace {
@@ -125,13 +129,13 @@ uint32_t do_div(int32_t num, int32_t denom) {
 // wrapping bits explicitly, including negative coordinates, rather than
 // relying on signed overflow or left-shifting a negative C++ value.
 int32_t mul32(int32_t a, int32_t b) {
-    return std::bit_cast<int32_t>(uint32_t(a) * uint32_t(b));
+    return signed_bits<int32_t>(uint32_t(a) * uint32_t(b));
 }
 int32_t neg32(int32_t value) {
-    return std::bit_cast<int32_t>(0u - uint32_t(value));
+    return signed_bits<int32_t>(0u - uint32_t(value));
 }
 int32_t ratio14(int32_t numerator, int32_t denominator) {
-    const int32_t scaled = std::bit_cast<int32_t>(uint32_t(numerator) << 14);
+    const int32_t scaled = signed_bits<int32_t>(uint32_t(numerator) << 14);
     if (scaled == INT32_MIN && denominator == -1) return INT32_MIN;
     return scaled / denominator;
 }
@@ -563,32 +567,131 @@ int dispatch(uint32_t swi) {
     return 1;
 }
 
-int dispatch_selected_math(uint32_t swi) {
-#if defined(GBARECOMP_BIOS_MATH_HLE)
-    // A sliced link/shadow owner advances devices at instruction boundaries.
-    // It has not granted this whole operation an atomic timing window.
-    if (!gbarecomp::native_service_window_allowed()) return 0;
-#endif
-    // Division by zero is outside this selected arithmetic contract. Preserve
-    // the real BIOS path without any native effects for those requests.
-    if ((swi == SWI_DIV && R(1) == 0) || (swi == SWI_DIV_ARM && R(0) == 0)) return 0;
-    return dispatch_math(swi);
+void do_register_ram_reset() {
+    const uint32_t flags = R(0);
+    // GBATEK RegisterRamReset; mGBA src/gba/bios.c. Keep the BIOS stack
+    // area intact, and use bus writes so device state and observers see reset.
+    auto clear = [](uint32_t begin, uint32_t end) {
+        for (uint32_t address = begin; address < end; address += 4)
+            wr32(address, 0);
+    };
+    wr16(0x04000000u, 0x0080u); // forced blank, even with no reset flags
+    wr16(0x04000120u, 0);       // BIOS also clears SIODATA32's low half
+    if (flags & 0x01u) clear(0x02000000u, 0x02040000u);
+    if (flags & 0x02u) clear(0x03000000u, 0x03007e00u);
+    if (flags & 0x04u) clear(0x05000000u, 0x05000400u);
+    if (flags & 0x08u) clear(0x06000000u, 0x06018000u);
+    if (flags & 0x10u) clear(0x07000000u, 0x07000400u);
+    if (flags & 0x20u) {
+        wr16(0x04000128u, 0);
+        wr16(0x04000134u, 0x8000u);
+        wr16(0x0400012au, 0);
+        wr16(0x04000140u, 0);
+        wr32(0x04000150u, 0);
+        wr32(0x04000154u, 0);
+    }
+    if (flags & 0x40u) {
+        for (uint32_t address = 0x04000060u; address <= 0x04000084u; address += 2)
+            wr16(address, 0);
+        wr16(REG_SOUNDBIAS, 0x0200u);
+        // Wave RAM has two banks; select each while clearing it.
+        wr16(0x04000070u, 0x0040u);
+        clear(0x04000090u, 0x040000a0u);
+        wr16(0x04000070u, 0);
+        clear(0x04000090u, 0x040000a0u);
+    }
+    if (flags & 0x80u) {
+        for (uint32_t address = 0x04000004u; address < 0x04000060u; address += 2)
+            wr16(address, 0);
+        wr16(0x04000020u, 0x0100u);
+        wr16(0x04000026u, 0x0100u);
+        wr16(0x04000030u, 0x0100u);
+        wr16(0x04000036u, 0x0100u);
+        clear(0x040000b0u, 0x040000e0u);
+        clear(0x04000100u, 0x04000110u);
+        wr16(0x04000200u, 0);
+        wr16(0x04000202u, 0xffffu);
+        wr16(0x04000204u, 0);
+        wr16(0x04000208u, 0);
+    }
+    runtime_tick(45);
+}
+
+void do_soft_reset() {
+    // GBATEK SoftReset: read the boot flag before clearing the reserved stack
+    // area, initialize the three BIOS banks, and branch rather than returning
+    // to the SWI caller. Generated SWIs tail-dispatch; the changed PC unwinds
+    // callers through their existing guest-return checks.
+    const uint32_t entry = rd8(0x03007ffau) ? 0x02000000u : 0x08000000u;
+    runtime_msr_cpsr(0xdfu, 9); // System, IRQ/FIQ masked during reset
+    for (uint32_t address = 0x03007e00u; address < 0x03008000u; address += 4)
+        wr32(address, 0);
+    for (unsigned i = 0; i < 13; ++i) setR(i, 0);
+    for (unsigned i = 0; i < 5; ++i) g_cpu.r8_12_user[i] = 0;
+    g_cpu.banked_sp[ARM_BANK_SUPERVISOR] = 0x03007fe0u;
+    g_cpu.banked_sp[ARM_BANK_IRQ] = 0x03007fa0u;
+    g_cpu.banked_sp[ARM_BANK_USER] = 0x03007f00u;
+    g_cpu.banked_lr[ARM_BANK_SUPERVISOR] = g_cpu.banked_lr[ARM_BANK_IRQ] = 0;
+    g_cpu.banked_spsr[ARM_BANK_SUPERVISOR] = g_cpu.banked_spsr[ARM_BANK_IRQ] = 0;
+    g_cpu.banked_lr[ARM_BANK_USER] = entry;
+    setR(13, 0x03007f00u);
+    setR(14, entry);
+    runtime_tick(45);
+    g_cpu.cpsr = 0x1fu;
+    setR(15, entry);
+    g_runtime_resume_pc = 0;
+    g_bios_cart_started = 1;
+    gbarecomp::active_bus()->latch_bios_prefetch(0xdcu, false);
+    std::fprintf(stderr, "[GBA-PATH-AUDIT] phase=soft-reset service=native target=0x%08X\n", entry);
+}
+
+int dispatch_native(uint32_t swi) {
+    // A BIOS-free bus cannot execute the recompiled retail reset routine:
+    // its service table is image data, not protected/open-bus instructions.
+    if (swi == SWI_SOFT_RESET) {
+        do_soft_reset();
+        return 1;
+    }
+    if (swi == SWI_REGISTER_RAM_RESET) do_register_ram_reset();
+    else if (!dispatch(swi)) {
+        // Never execute image-backed firmware against protected/open-bus data.
+        // Unsupported titles require an image before Play; report a dynamic
+        // request from modified code explicitly rather than inventing success.
+        std::fprintf(stderr, "Native BIOS service 0x%02X is unavailable without a BIOS image. "
+            "Select a BIOS in the launcher before using this feature.\n", swi);
+        std::abort();
+    }
+    gbarecomp::active_bus()->latch_bios_prefetch(0x188u, false);
+    return 1;
 }
 
 }  // namespace
 
 void bios_hle_set_mode(BiosHleMode mode) {
     g_mode = mode;
-    g_bios_hle_hook = (mode == BiosHleMode::On) ? &dispatch :
-        (bios_native_math_enabled() ? &dispatch_selected_math : nullptr);
+    switch (mode) {
+    case BiosHleMode::Off:
+        g_bios_hle_hook = nullptr;
+        break;
+    case BiosHleMode::On: g_bios_hle_hook = &dispatch; break;
+    case BiosHleMode::Native: g_bios_hle_hook = &dispatch_native; break;
+    }
 }
 
-bool bios_native_math_enabled() {
-#if defined(GBARECOMP_BIOS_MATH_HLE)
-    return true;
-#else
+bool bios_hle_build_default() {
+#if defined(GBARECOMP_BIOS_LLE)
     return false;
+#else
+    return true;
 #endif
+}
+
+int (*bios_hle_swi_hook(BiosHleMode mode))(uint32_t) {
+    switch (mode) {
+    case BiosHleMode::On: return &dispatch;
+    case BiosHleMode::Native: return &dispatch_native;
+    default: return nullptr;
+    }
 }
 
 void bios_hle_boot_skip(uint32_t cart_entry) {
@@ -621,19 +724,21 @@ void bios_hle_boot_skip(uint32_t cart_entry) {
     // renders the backdrop (PAL[0]) instead of hardware forced-blank white,
     // which is the first native-vs-oracle divergence.
     bus_write_u16(0x04000000u, 0x0080u);
-    // POSTFLG (0x04000300): the real BIOS sets bit 0 to 1 before handing off
-    // to the cart, and mGBA's skipBios does the same. Games read this to tell
-    // a cold boot from a warm reset; leaving it 0 diverged from the oracle.
-    bus_write_u8(0x04000300u, 0x01u);
+    // Cartridge boot handoff: GPIO mode distinguishes a normal boot from
+    // multiboot, and POSTFLG marks completed BIOS startup.
+    bus_write_u16(0x04000134u, 0x8000u);
+    bus_write_u8(0x04000300u, 1u);
+    if (auto* bus = gbarecomp::active_bus(); bus && bus->native_bios())
+        bus->latch_bios_prefetch(0xdcu, false);
 }
 
 BiosHleMode bios_hle_mode() { return g_mode; }
 
 const char* bios_hle_mode_name(BiosHleMode mode) {
     switch (mode) {
-    case BiosHleMode::Off: return bios_native_math_enabled()
-        ? "LLE (build-selected native math)" : "LLE (recompiled BIOS)";
-    case BiosHleMode::On:  return "HLE (with LLE fallback)";
+    case BiosHleMode::Off: return "LLE (recompiled BIOS; GBARECOMP_BIOS_IMPLEMENTATION=LLE)";
+    case BiosHleMode::On:  return "HLE (native SWI catalog + firmware IRQ/wait; uncovered SWIs run the recompiled BIOS)";
+    case BiosHleMode::Native: return "HLE (no firmware image)";
     }
     return "unknown";
 }

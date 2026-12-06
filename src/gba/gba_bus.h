@@ -19,6 +19,7 @@
 #include <span>
 
 #include "gba_audio.h"
+#include "mp2k_native.h"
 #include "gba_bios.h"
 #include "gba_io.h"
 #include "gba_memory.h"
@@ -89,6 +90,8 @@ public:
     // nullptr to leave BIOS region unmapped.
     void set_bios(const GbaBios* bios) { bios_ = bios; }
     const GbaBios* bios() const { return bios_; }
+    void enable_native_bios() { native_bios_ = true; }
+    bool native_bios() const { return native_bios_; }
 
     // Real GBA BIOS bytes are protected after the BIOS hands control
     // to cartridge code. Runtime-generated reads update this from the
@@ -132,7 +135,7 @@ public:
         // arm the GPIO clock if present. No-op for non-clock carts.
         rtc_.configure(rom_bytes, rom_size);
         gpio_.attach(&rtc_);   // idempotent; further devices attach here
-        gyro_.configure(rom_bytes, rom_size);
+        gyro_.configure(false);
         gpio_.attach(&gyro_);
         // Boktai's solar sensor shares those same four pins with the clock,
         // arbitrating on pin 2 (the RTC's chip select). It has no ROM
@@ -172,6 +175,8 @@ public:
 
     GbaGyro&       gyro()       { return gyro_; }
     const GbaGyro& gyro() const { return gyro_; }
+    Mp2kNativeAudit& mp2k_native_audit() { return mp2k_native_audit_; }
+    const Mp2kNativeAudit& mp2k_native_audit() const { return mp2k_native_audit_; }
     GbaSolarSensor&       solar()       { return solar_; }
     const GbaSolarSensor& solar() const { return solar_; }
     GbaMatrixMemory&       matrix()       { return matrix_; }
@@ -187,8 +192,8 @@ public:
     uint8_t* pal_ptr()   { return pal_.data();   }
     uint8_t* vram_ptr()  {
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-        // An escaped mutable pointer can be used after any later draw. Keep
-        // the compatible eager CPU route for this bus's remaining lifetime.
+        // An escaped pointer may write after any later draw. Compare every
+        // block before the next native publication for this bus's lifetime.
         draw_vram_alias_exposed_ = true;
 #endif
         return vram_.data();
@@ -347,6 +352,7 @@ private:
     const uint8_t* rom_  = nullptr;
     std::size_t    rom_size_ = 0;
     bool           bios_access_enabled_ = true;
+    bool           native_bios_ = false;
     bool           audio_shadow_request_ = false;
     uint32_t       bios_prefetch_ = 0;   // latched BIOS open-bus value
     uint32_t       open_bus_pc_   = 0;   // live PC for unmapped open-bus
@@ -368,6 +374,7 @@ private:
 
     GbaIo       io_dispatch_;
     GbaAudio    audio_;
+    Mp2kNativeAudit mp2k_native_audit_;
     GbaSave     save_;
     GbaMatrixMemory matrix_;
     GbaRtc      rtc_;

@@ -151,6 +151,26 @@ file picker where available. Only the chosen local path is written to
 package or repository. A stale remembered path is revalidated before every
 commit.
 
+Trusted native data adapters can call `mod_runtime_read_required_asset` after
+commit to read the declared source again with the same size/SHA-1 checks. An
+optional `ModAssetMember` names one exact ZIP member and its size/SHA-1. The
+shared ZIP parser validates the archive, extracts only that member into a newly
+created transient directory under the writable mod-state root, checks it and
+removes the directory. The original archive and the package remain unchanged.
+No extracted payload belongs in a release or build-generated source header.
+
+`decode_mod_ips` and `apply_mod_ips` provide bounded literal/RLE IPS plans for
+trusted data adapters. They retain IPS author order: later records in one patch
+replace earlier records and are normalized into disjoint ranges. Overlaps
+between separately selected patches, resizing and truncation are rejected.
+They bind the original cartridge SHA-1 and optionally require the exact
+prepared native-program SHA-1. An adapter
+changes only the private buffer passed to `prepare_mod_rom_data`. The existing
+`mod_rom_data_internal::prepare` remains the sole publication route: native
+coverage, expected-byte claims, transactional `rmod_apply` and plan fingerprint
+are unchanged. Guest RAM and live cartridge writes are not replaced or disabled
+by this input preparation helper. Missing or changed inputs fail before boot.
+
 The target combines a stable game ID with the same lowercase ROM SHA-1 used by
 the runtime's stock-image gate. Resolution fails before boot if an enabled
 feature targets another image, names a missing trusted plugin, or collides with
@@ -176,6 +196,20 @@ label = "Enhanced"
 ```
 
 Supported types are `boolean`, `choice`, and bounded `integer`.
+
+### HQx pixel smoothing
+
+Titles can offer the replaceable HQx library as one default-off feature with a
+`choice` option for HQ2x, HQ3x or HQ4x. A trusted title plugin reads its committed
+option with `gba_mod_option_value`, then calls `gbarecomp::set_hqx_scale` from
+`hq2x_filter.h` with 2, 3 or 4. A reset callback selects 0 for normal pixels.
+Only one factor can be selected. The original `set_hq2x_enabled` entry point
+continues to select 2 or 0 for existing plugins.
+
+Filtering changes only the host presentation picture, including an adaptive
+view's full logical width. It does not change the guest raster or snapshot.
+The library remains dynamically replaceable, and `gbarecomp_stage_hq2x` stages
+its complete corresponding HQx sources, build file and LGPL notices.
 
 ### Cheat codes
 
@@ -204,14 +238,29 @@ codes are parsed by the engine's strict interpreter
 implementation) when the manifest is read, and the whole manifest is
 rejected before boot if any line is malformed, encrypted (type `9`), an
 unsupported `D` code, an incomplete slide/fill list, a trailing conditional,
-misaligned, or addresses anything outside EWRAM/IWRAM. A cheat-owning feature
+misaligned, or addresses unsupported device memory. EWRAM, IWRAM, palette,
+VRAM, OAM and loaded cartridge windows accept ordinary memory operations,
+including physical mirrors. IO and save-device commands have separate
+semantics and are not treated as ordinary memory writes. A cheat-owning feature
 must declare `default_enabled = false`.
 
 After **Play/Commit**, the runner re-applies the committed cheats once per
-guest frame at frame start through the normal bus. With no cheat feature
-enabled nothing is armed, so frames and savestates are byte-identical to a
-stock run. Diagnostic replay capture is disabled while cheats are enabled,
-and replay playback never applies them. Netplay never loads the package
+guest frame at frame start. Programs using cartridge memory evaluate against
+a shadow view, then commit RAM and image changes together through the shared
+mod transaction. The transaction checks expected bytes, target and plan
+identity, conflicting writes and rollback. Cartridge data remains writable;
+changes to bytes used by generated native code require an exact compiled
+native profile. Regenerate older titles to supply the native dependency map.
+The original image file is never a write destination. Sparse cartridge changes
+save and restore through the normal MODS state section; a different resolved
+plan is rejected before any guest state changes. Failed frame transactions
+stop execution and report the error.
+
+With no cheat feature enabled, guest memory and frame behavior remain stock.
+Diagnostic replay capture has its own visible Mods control; it
+defaults on and retains the player's saved choice independently of cheats.
+Committed cheats also run during replay playback; use the same build, original
+ROM and Mods choices as the recording. Netplay never loads the package
 catalog, so cheats cannot desync a session; they are unavailable there by
 construction. TCP `{"cmd":"mod_cheats"}` reports the active set and the
 always-on count of frames they were applied.
@@ -320,6 +369,39 @@ the generic launcher control hidden and set
 `RunOptions::mod_owns_adaptive_view`; the package state then remains
 authoritative over stale config, CLI, or environment values.
 
+A title may set `RunOptions::prepare_mod_rom_data` for a trusted, statically
+linked data-only enhancement. It runs once after original-cartridge validation
+and committed plugin activation, before the bus or CPU receives the process-local
+image. The default is null. The original cartridge identity and header are
+validated first; the loaded header may then be changed by the mod. The callback
+must preserve every instruction, folded literal and copied-code byte used by that title's
+generated native program; verify the actual generated corpus before using it.
+Executable changes require a separately regenerated native program instead.
+Return `Prepared` to recompute the effective image SHA-1 used by snapshots,
+diagnostic replay and the overlay cache, `Unchanged` when no preparation is
+needed, or `Failed` with a stable error string to reject launch. The runtime
+stages the callback's changes and publishes only after disposition, expected-byte
+transaction and native-profile validation succeed. Failure, exceptions and a
+callback that changes bytes while returning `Unchanged` leave the image intact.
+Original cartridge files and native saves are not rewritten by this hook.
+Online launch bypasses mod activation and this callback.
+
+For an exact code-changing variant, return `PreparedNativeProgram` instead and
+declare a `RunOptions::mod_native_programs` catalog entry containing its exact
+effective SHA-1 and a separately generated `RuntimeNativeProgram`. The catalog
+selects the cartridge dispatch table and copied-RAM templates/entries together
+before any guest fetch or cache/snapshot use. No match, duplicate matches or an
+invalid save namespace reject launch; selection resets to the stock program on
+every run. The generator's `--output-prefix` creates a linkable program without
+auto-registering a second set of RAM templates. `Prepared` retains its original
+data-only contract.
+
+Each compiled variant may declare a separate default native-save namespace.
+Supplying its owning package/feature IDs also makes the launcher's Save row and
+import/clear controls follow the staged choice. Explicit config/CLI save paths
+take precedence. Current-build states identify the effective ROM and reject a
+different program; this does not change native progress files.
+
 Trusted view plugins can read validated enabled-feature options with
 `gba_mod_option_value(package_id, feature_id, option_id)`. Values are immutable
 until the next commit/initialization; unavailable or disabled options return
@@ -337,6 +419,8 @@ them inside native X 0..239. `g_ws_authored_margin_layers` exempts these authore
 pixels from native window layer masks, as it does authored BG pixels, while
 preserving BG depth and OBJ enable. All hooks are cleared between games.
 
-The initial operation vocabulary is intentionally limited to trusted
-activation plugins. Future guarded ROM writes, asset overlays, and hooks must
-retain the same pre-boot validation and no-arbitrary-code model.
+Package operations remain limited to trusted activation plugins. Guarded plans
+may write guest RAM and the loaded cartridge image; the original input file
+stays read-only. Packages do not load arbitrary host-native code. Operations
+retain target identity, expected-byte guards, conflict checks, plan fingerprints
+and transactional rollback through the existing pre-boot publication path.

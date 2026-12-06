@@ -1,6 +1,14 @@
+#include <recomp_input.h>
 // host_window.cpp — SDL2-backed window. Stubs out when SDL2 isn't found.
 
 #include "host_window.h"
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+#include "gba_native_draw_frame.h"
+#endif
+#include "host_capture.h"
+#if defined(GBARECOMP_ENABLE_HQ2X)
+#include "hq2x_filter.h"
+#endif
 #if defined(GBARECOMP_GBA_PAD_BINDS)
 #include "consoles/gba/gba_pad_binds.h"
 #endif
@@ -34,6 +42,7 @@
 #if defined(GBARECOMP_HAVE_SDL2)
 
 #include <SDL.h>
+#include <retro_presentation/sdl2.h>
 #include "stereo_audio_stream.h"
 
 #if defined(GBARECOMP_RUNTIME_UI)
@@ -123,22 +132,18 @@ constexpr int assist_pad_axis(int code, bool positive) {
 
 bool assist_pad_down(SDL_GameController* controller, int binding) {
     if (!controller || !SDL_GameControllerGetAttached(controller)) return false;
+    ri_device sample{};
     if (binding > 0 && binding < 100) {
         const int code = binding - 1;
-        return code >= 0 && code < SDL_CONTROLLER_BUTTON_MAX &&
-               SDL_GameControllerGetButton(
-                   controller, static_cast<SDL_GameControllerButton>(code));
+        if (code >= SDL_CONTROLLER_BUTTON_MAX || code >= 32) return false;
+        if (SDL_GameControllerGetButton(controller, static_cast<SDL_GameControllerButton>(code)))
+            sample.buttons = 1u << code;
+    } else if (binding >= 100) {
+        const int axis = (binding - 100) / 2;
+        if (axis >= SDL_CONTROLLER_AXIS_MAX || axis >= RI_MAX_AXES) return false;
+        sample.axes[axis] = SDL_GameControllerGetAxis(controller, static_cast<SDL_GameControllerAxis>(axis));
     }
-    if (binding >= 100) {
-        const int encoded = binding - 100;
-        const int code = encoded / 2;
-        const bool positive = (encoded & 1) != 0;
-        if (code < 0 || code >= SDL_CONTROLLER_AXIS_MAX) return false;
-        const Sint16 value = SDL_GameControllerGetAxis(
-            controller, static_cast<SDL_GameControllerAxis>(code));
-        return positive ? value >= 16000 : value <= -16000;
-    }
-    return false;
+    return ri_binding_held(&sample, static_cast<uint32_t>(binding), 15999) != 0;
 }
 
 // ── MC-WS-002 present-cadence ring ───────────────────────────────────────
@@ -348,9 +353,13 @@ HostWindow* g_haptic_window = nullptr;
 std::atomic<bool> g_settings_menu_requested{false};
 
 struct Backend {
+#if defined(GBARECOMP_ENABLE_HQ2X)
+    Hq2xFilter hq2x;
+#endif
     SDL_Window*   window   = nullptr;
     SDL_Renderer* renderer = nullptr;
-    SDL_Texture*  texture  = nullptr;
+    SDL_Texture*  texture  = nullptr; // borrowed from presentation
+    RpSdl2* presentation = nullptr;
     std::unique_ptr<HdGpuRenderer> hd_gpu;
     bool hd_gpu_checked = false;
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
@@ -359,12 +368,7 @@ struct Backend {
     SDL_Texture* resident_frame = nullptr;
     Uint32        texture_format = SDL_PIXELFORMAT_RGB24;
     std::vector<uint32_t> packed_upload;
-    unsigned      presentation_source_w = 0, presentation_source_h = 0;
     std::vector<uint8_t> presentation_upload;
-    SDL_Texture*  sharp_texture = nullptr;
-    int           sharp_texture_w = 0;
-    int           sharp_texture_h = 0;
-    bool          sharp_target_failed = false;
     SDL_AudioDeviceID audio_dev = 0;
     SDL_GameController* controller = nullptr;
     SDL_JoystickID      controller_id = -1;
@@ -416,6 +420,7 @@ struct Backend {
     PresentationLayout last_layout{};
     void (*host_overlay)(HostOverlay*) = nullptr;
     bool anchor_top = false;         // portrait: image at the top edge
+    bool black_bars = false;
     bool insets_from_env = false;    // GBARECOMP_SAFE_INSETS overrides platform
     // Mobile lifecycle / haptics.
     bool backgrounded = false;
@@ -507,9 +512,9 @@ struct Backend {
 #if defined(GBARECOMP_GBA_PAD_BINDS)
     std::string input_config_dir;
     std::string preferred_pad_guid;
-    int pad_buttons[10] = {};
-    int pad_axes[10] = {};
-    int pad_axis_dirs[10] = {};
+    int pad_buttons[20] = {};
+    int pad_axes[20] = {};
+    int pad_axis_dirs[20] = {};
     int pad_deadzone = 6553;
 #endif
     HotkeyBind   hotkeys[HK_COUNT];     // [KeyMap] bindings
@@ -543,64 +548,6 @@ struct Backend {
     PresentCadence cadence;
 };
 
-void destroy_sharp_texture(Backend* b) {
-    if (!b) return;
-    if (b->sharp_texture) SDL_DestroyTexture(b->sharp_texture);
-    b->sharp_texture = nullptr;
-    b->sharp_texture_w = 0;
-    b->sharp_texture_h = 0;
-}
-
-bool ensure_sharp_texture(Backend* b, int factor) {
-    if (!b || !b->renderer || factor < 2) return false;
-    const int width = b->base_w * factor;
-    const int height = b->base_h * factor;
-    if (b->sharp_texture &&
-        b->sharp_texture_w == width &&
-        b->sharp_texture_h == height) {
-        return true;
-    }
-
-    SDL_RendererInfo info{};
-    if (SDL_GetRendererInfo(b->renderer, &info) == 0 &&
-        ((info.max_texture_width > 0 && width > info.max_texture_width) ||
-         (info.max_texture_height > 0 && height > info.max_texture_height))) {
-        if (!b->sharp_target_failed) {
-            std::fprintf(stderr,
-                         "host_window: sharp scaler target %dx%d exceeds "
-                         "renderer limit %dx%d; using nearest fallback\n",
-                         width, height, info.max_texture_width,
-                         info.max_texture_height);
-            b->sharp_target_failed = true;
-        }
-        destroy_sharp_texture(b);
-        return false;
-    }
-
-    destroy_sharp_texture(b);
-    b->sharp_texture = SDL_CreateTexture(
-        b->renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET,
-        width, height);
-    if (!b->sharp_texture) {
-        if (!b->sharp_target_failed) {
-            std::fprintf(stderr,
-                         "host_window: sharp scaler target creation failed: "
-                         "%s; using nearest fallback\n",
-                         SDL_GetError());
-            b->sharp_target_failed = true;
-        }
-        return false;
-    }
-    b->sharp_texture_w = width;
-    b->sharp_texture_h = height;
-    b->sharp_target_failed = false;
-    SDL_SetTextureBlendMode(b->sharp_texture, SDL_BLENDMODE_NONE);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(b->sharp_texture, SDL_ScaleModeLinear);
-#endif
-    return true;
-}
-
 void close_game_controller(Backend* b) {
     if (!b || !b->controller) return;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
@@ -624,7 +571,7 @@ void load_controller_bindings(Backend* b) {
         SDL_GameControllerGetJoystick(b->controller)),guid,sizeof(guid));
     rui_pad_binds_init(&kRuiGbaPadSpec,path.c_str());
     b->pad_deadzone=std::max(1,rui_pad_binds_deadzone(&kRuiGbaPadSpec,path.c_str(),guid)*32767/100);
-    for(int i=0;i<10;++i) {
+    for(int i=0;i<kRuiGbaPadSpec.count && i<20;++i) {
         char source[48];rui_pad_binds_label(&kRuiGbaPadSpec,path.c_str(),guid,i,source,sizeof(source));
         b->pad_buttons[i]=(int)SDL_GameControllerGetButtonFromString(source);
         b->pad_axes[i]=-1;b->pad_axis_dirs[i]=0;
@@ -717,6 +664,7 @@ struct PadLayout {
     PadCircle a, b;
     PadRect l, r, select, start;
     PadRect toggle;
+    PadRect menu;
 };
 
 PadLayout compute_pad_layout(const Backend* b) {
@@ -811,6 +759,10 @@ PadLayout compute_pad_layout(const Backend* b) {
     cx = std::clamp(cx, left + tw * 0.5f, std::max(left + tw * 0.5f, right - tw * 0.5f));
     cy = std::clamp(cy, top + th * 0.5f, std::max(top + th * 0.5f, bottom - th * 0.5f));
     p.toggle = {cx - tw * 0.5f, cy - th * 0.5f, tw, th};
+    // Keep Settings reachable when every game button is hidden. Its host
+    // control stays between the shoulders, inside the same safe-area bounds.
+    p.menu = {(left + right) * 0.5f - 7.5f * mm, top + margin,
+              15.0f * mm, shoulder_h};
     return p;
 }
 
@@ -852,6 +804,15 @@ bool pad_toggle_available(const Backend* b) {
     // The toggle is offered only when something other than the pad can drive
     // the game; a pad-only title must never be left without controls.
     return b && b->touch_policy && (b->touch_controls || b->touch_emulation);
+}
+
+bool menu_button_available(const Backend* b) {
+#if defined(GBARECOMP_RUNTIME_UI)
+    return b && b->touch_controls && b->runtime_ui;
+#else
+    (void)b;
+    return false;
+#endif
 }
 
 Backend::TouchPoint* find_touch(Backend* b, SDL_FingerID id) {
@@ -1180,6 +1141,25 @@ void draw_pad_toggle(Backend* b, HostOverlay& ov) {
     ov.fill_circle(r.x + r.w * 0.80f, cy + s * 0.5f, s * 0.55f, {230, 238, 248, 190}, S);
 }
 
+void draw_menu_button(Backend* b, HostOverlay& ov) {
+    if (!menu_button_available(b)) return;
+    const auto r = compute_pad_layout(b).menu;
+    const auto space = OverlaySpace::Drawable;
+    ov.fill_rect(r.x, r.y, r.w, r.h, r.h * 0.25f, {20, 26, 38, 170}, space);
+    ov.stroke_rect(r.x, r.y, r.w, r.h, r.h * 0.25f, 1.5f, {230, 238, 248, 190}, space);
+    if (ov.text_supported()) {
+        const float size = 3.4f * b->px_per_mm;
+        ov.text(r.x + r.w * 0.5f, r.y + (r.h - size) * 0.5f, size,
+                {230, 238, 248, 235}, "Menu", OverlayAlign::Center, space);
+    } else {
+        for (int i = -1; i <= 1; ++i) {
+            const float y = r.y + r.h * (0.5f + 0.2f * i);
+            ov.line(r.x + r.w * 0.3f, y, r.x + r.w * 0.7f, y,
+                    1.5f, {230, 238, 248, 235}, space);
+        }
+    }
+}
+
 // Progress ring for the engine-owned long press (opens runtime settings)
 // when no game policy claims the gesture.
 void draw_engine_long_press(Backend* b, HostOverlay& ov) {
@@ -1485,6 +1465,7 @@ void draw_host_chrome(Backend* b, HostOverlay& ov, bool menu_open) {
     if (b->host_overlay) b->host_overlay(&ov);
     draw_touch_pad(b, ov);
     draw_pad_toggle(b, ov);
+    draw_menu_button(b, ov);
     draw_engine_long_press(b, ov);
 }
 
@@ -1539,7 +1520,15 @@ void render_host_layers(Backend* b) {
     SDL_RenderSetLogicalSize(b->renderer, logical_w, logical_h);
     SDL_RenderSetScale(b->renderer, 1.0f, 1.0f);
     SDL_RenderSetViewport(b->renderer, &viewport);
-    SDL_RenderSetScale(b->renderer, scale_x, scale_y);
+    // SDL2-compat reports the effective logical*user scale, while SetScale
+    // accepts the user factor. Native SDL2 uses an absolute scale. Observe
+    // each backend's effective unit factor instead of reapplying the logical
+    // letterbox multiplier on every overlay frame (3 -> 9 -> 27 -> ...).
+    float unit_scale_x = 1.0f, unit_scale_y = 1.0f;
+    SDL_RenderGetScale(b->renderer, &unit_scale_x, &unit_scale_y);
+    SDL_RenderSetScale(b->renderer,
+        scale_x / (unit_scale_x > 0.0f ? unit_scale_x : 1.0f),
+        scale_y / (unit_scale_y > 0.0f ? unit_scale_y : 1.0f));
     SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_NONE);
 }
 
@@ -1553,36 +1542,12 @@ PresentationLayout current_presentation_layout(Backend* b, int* out_w, int* out_
         drawable_w <= 0 || drawable_h <= 0) {
         SDL_GetWindowSize(b->window, &drawable_w, &drawable_h);
     }
-    PresentationLayout layout{};
-    if (b->resize_driven_view || b->expanded_view || b->touch_policy) {
-        // Responsive games fill the whole display (live rotation included);
-        // touch-first games also fill it, since their controls are gestures.
-        layout = compute_adaptive_presentation_layout(drawable_w, drawable_h,
-                                                      b->base_w, b->base_h);
-    } else {
-        // Pad-only titles: reserve roughly one fifth of the display on each
-        // side for the controls. Prefer an exact integer multiple so pixel art
-        // stays crisp and symmetric.
-        const int width_limited_scale =
-            static_cast<int>((drawable_w * 0.62f) / b->base_w);
-        const int height_limited_scale =
-            static_cast<int>((drawable_h * 0.90f) / b->base_h);
-        const int integer_scale =
-            std::max(1, std::min(width_limited_scale, height_limited_scale));
-        int game_w = b->base_w * integer_scale;
-        int game_h = b->base_h * integer_scale;
-        int scale_out = integer_scale;
-        if (game_w > drawable_w || game_h > drawable_h) {
-            const float scale = std::min(
-                static_cast<float>(drawable_w) / b->base_w,
-                static_cast<float>(drawable_h) / b->base_h);
-            game_w = std::max(1, static_cast<int>(b->base_w * scale));
-            game_h = std::max(1, static_cast<int>(b->base_h * scale));
-            scale_out = 0;
-        }
-        layout = {(drawable_w - game_w) / 2, (drawable_h - game_h) / 2,
-                  game_w, game_h, scale_out};
-    }
+    // Fit every game to the real Activity surface at its selected aspect.
+    // Touch controls already draw over that surface and use this same layout
+    // for input mapping; reserving fixed side rails shrinks pad-only games
+    // even when the player uses a controller or hides the pad.
+    PresentationLayout layout = compute_adaptive_presentation_layout(
+        drawable_w, drawable_h, b->base_w, b->base_h);
 #else
     PresentationLayout layout{};
     if (!b->expanded_view && !b->resize_driven_view) {
@@ -1853,10 +1818,34 @@ HostWindow::~HostWindow() {
 
 bool HostWindow::is_available() { return true; }
 
+void HostWindow::report_graphics_error(const char* reason) {
+    const std::string message = std::string(
+#if defined(__ANDROID__) && defined(GBARECOMP_NATIVE_DRAW_JOBS)
+        "This experimental graphics build requires OpenGL ES 3.0 and a compatible GPU driver. "
+        "Graphics could not start or continue on this device.\n\n"
+#elif defined(__ANDROID__)
+        "The Android graphics window could not start or continue on this device.\n\n"
+#else
+        "This game needs a supported GPU and graphics driver. It cannot continue "
+        "on this device.\n\n"
+#endif
+        ) + (reason ? reason : "Graphics are unavailable.");
+    std::fprintf(stderr, "[gbarecomp:graphics] %s\n", message.c_str());
+    const auto hidden = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && *value && *value != '0';
+    };
+    if (capture::requested() || hidden("GBARECOMP_WINDOW_HIDDEN") || hidden("LNG_TEST_HIDDEN"))
+        return;
+    if (SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Graphics unavailable",
+                                 message.c_str(), nullptr) != 0)
+        std::fprintf(stderr, "[gbarecomp:graphics] Could not display the error: %s\n", SDL_GetError());
+}
+
 bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                       const char* screen, bool linear_filter, bool sharp_filter,
-                      bool resize_driven_view, int audio_freq,
-                      bool freely_resizable_window) {
+                      bool resize_driven_view,
+                      bool freely_resizable_window, int audio_rate) {
     if (open_) return true;
     if (scale < 1) scale = 1;
     if (base_w < 1) base_w = 240;
@@ -1939,10 +1928,17 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         b->hotkeys[h] = parse_hotkey(kHotkeyDefaults[h]);
     // Linear vs nearest scaling is a texture-creation-time hint.
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear_filter ? "linear" : "nearest");
-    const int win_w = base_w * scale;
-    const int win_h = base_h * scale;
+    int win_w = base_w * scale;
+    int win_h = base_h * scale;
     const char* hidden_env = std::getenv("GBARECOMP_WINDOW_HIDDEN");
-    const bool hidden_window = hidden_env && *hidden_env && *hidden_env != '0';
+    // Unattended capture: a never-shown window of exactly the capture size.
+    const bool capturing = gbarecomp::capture::requested();
+    if (capturing) {
+        int cw = 0, ch = 0;
+        gbarecomp::capture::window_size(&cw, &ch);
+        if (cw > 0 && ch > 0) { win_w = cw; win_h = ch; }
+    }
+    const bool hidden_window = capturing || (hidden_env && *hidden_env && *hidden_env != '0');
     Uint32 window_flags = (hidden_window ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) |
         ((b->expanded_view || b->resize_driven_view ||
           b->freely_resizable_window)
@@ -1958,6 +1954,21 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     if (orientation_policy_ == 2) window_flags |= SDL_WINDOW_RESIZABLE;
     window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS;
 #endif
+#if defined(__ANDROID__) && defined(GBARECOMP_GPU_HD_EXPERIMENT)
+    // Keep the ES3 context when SDL creates its opengles2 renderer. Without
+    // OPENGL on the window SDL replaces it using that driver's ES2 defaults.
+    if (SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES) != 0 ||
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) != 0 ||
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0) != 0) {
+        std::fprintf(stderr, "host_window: OpenGL ES 3.0 context request failed: %s\n", SDL_GetError());
+        delete b;
+        return false;
+    }
+    window_flags |= SDL_WINDOW_OPENGL;
+#endif
+    // Explicit unattended native-front-end override; owner handoffs omit it.
+    if (const char* hidden = std::getenv("GBARECOMP_QA_HIDDEN"); hidden && hidden[0] == '1')
+        window_flags = (window_flags & ~SDL_WINDOW_SHOWN) | SDL_WINDOW_HIDDEN;
     b->window = SDL_CreateWindow(title ? title : "gbarecomp",
                                  SDL_WINDOWPOS_CENTERED,
                                  SDL_WINDOWPOS_CENTERED,
@@ -2006,7 +2017,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "direct3d11",
                             SDL_HINT_DEFAULT);
 #endif
-#elif defined(GBARECOMP_GPU_HD_EXPERIMENT)
+#elif defined(GBARECOMP_GPU_HD_EXPERIMENT) && !defined(__ANDROID__)
     const bool renderer_default_owned = !SDL_GetHint(SDL_HINT_RENDER_DRIVER);
 #endif
     const char* vsync_env = std::getenv("GBARECOMP_VSYNC");
@@ -2022,6 +2033,18 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                     : Uint32{0});
 #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
     int preferred_driver = -1;
+#if defined(__ANDROID__)
+    for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i) {
+        SDL_RendererInfo info{};
+        if (SDL_GetRenderDriverInfo(i, &info) == 0 && info.name &&
+            std::strcmp(info.name, "opengles2") == 0) preferred_driver = i;
+    }
+    if (preferred_driver < 0) {
+        SDL_SetError("OpenGL ES 3.0 graphics require the SDL GLES renderer");
+        SDL_DestroyWindow(b->window); delete b;
+        return false;
+    }
+#else
     if (prefer_gpu_hd_ && renderer_default_owned && !std::getenv("SDL_RENDER_DRIVER")) {
         for (int i=0;i<SDL_GetNumRenderDrivers();++i) {
             SDL_RendererInfo info{};
@@ -2029,11 +2052,14 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                 preferred_driver=i;
         }
     }
+#endif
     // Select this window's backend directly. Keep existing process hints and
     // compatibility with SDL releases before SDL_ResetHint was introduced.
     b->renderer = SDL_CreateRenderer(b->window, preferred_driver, renderer_flags);
+#if !defined(__ANDROID__)
     if (!b->renderer && preferred_driver>=0)
         b->renderer=SDL_CreateRenderer(b->window,-1,renderer_flags);
+#endif
 #else
     b->renderer = SDL_CreateRenderer(b->window, -1, renderer_flags);
 #endif
@@ -2043,14 +2069,18 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                      "falling back to unsynchronized presentation: %s\n",
                      SDL_GetError());
         b->renderer = SDL_CreateRenderer(
+#if defined(__ANDROID__) && defined(GBARECOMP_GPU_HD_EXPERIMENT)
+            b->window, preferred_driver, SDL_RENDERER_ACCELERATED);
+#else
             b->window, -1, SDL_RENDERER_ACCELERATED);
+#endif
     }
+#if !defined(GBARECOMP_NATIVE_DRAW_JOBS)
     if (!b->renderer) {
         std::fprintf(stderr, "host_window: accelerated renderer failed: %s\n", SDL_GetError());
-        // Fall back to software renderer if accelerated path is
-        // unavailable (headless Windows, RDP, etc.).
         b->renderer = SDL_CreateRenderer(b->window, -1, SDL_RENDERER_SOFTWARE);
     }
+#endif
     if (!b->renderer) {
         std::fprintf(stderr, "host_window: SDL_CreateRenderer failed: %s\n",
                      SDL_GetError());
@@ -2058,6 +2088,24 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         delete b;
         return false;
     }
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    {
+        SDL_RendererInfo required{};
+#if defined(__ANDROID__)
+        constexpr const char* required_driver = "opengles2";
+#else
+        constexpr const char* required_driver = "opengl";
+#endif
+        if (SDL_GetRendererInfo(b->renderer, &required) != 0 || !required.name ||
+            std::strcmp(required.name, required_driver) != 0 ||
+            !(required.flags & SDL_RENDERER_ACCELERATED)) {
+            std::fprintf(stderr, "host_window: Native GPU graphics require a compatible GPU renderer; selected renderer=%s.\n",
+                required.name ? required.name : "unavailable");
+            SDL_DestroyRenderer(b->renderer); SDL_DestroyWindow(b->window); delete b;
+            return false;
+        }
+    }
+#endif
     {
         SDL_RendererInfo info{};
         if (SDL_GetRendererInfo(b->renderer, &info) == 0) {
@@ -2076,8 +2124,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     }
     b->cadence.init();
 #if defined(__ANDROID__)
-    // Mobile presentation owns the whole drawable: a centered integer-scaled
-    // game viewport plus dedicated side rails for touch controls.
+    // Mobile presentation fits the game to the whole drawable; host controls
+    // and their input mapping share the explicit presentation rectangle.
     SDL_RenderSetLogicalSize(b->renderer, 0, 0);
     SDL_SetRenderDrawColor(b->renderer, 0, 0, 0, 255);
 #else
@@ -2107,37 +2155,30 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         }
     }
 #endif
-    b->texture = SDL_CreateTexture(b->renderer,
-                                   b->texture_format,
-                                   SDL_TEXTUREACCESS_STREAMING,
-                                   base_w, base_h);
-    if (!b->texture && b->texture_format != SDL_PIXELFORMAT_RGB24) {
+    b->presentation = rp_sdl2_create(b->renderer, b->texture_format, base_w, base_h,
+        b->linear_filter && !b->integer_scale);
+    if (!b->presentation && b->texture_format != SDL_PIXELFORMAT_RGB24) {
         b->texture_format = SDL_PIXELFORMAT_RGB24;
-        b->texture = SDL_CreateTexture(b->renderer, b->texture_format,
-            SDL_TEXTUREACCESS_STREAMING, base_w, base_h);
+        b->presentation = rp_sdl2_create(b->renderer, b->texture_format, base_w, base_h,
+            b->linear_filter && !b->integer_scale);
     }
-    if (!b->texture) {
-        std::fprintf(stderr, "host_window: SDL_CreateTexture failed: %s\n",
-                     SDL_GetError());
-        SDL_DestroyRenderer(b->renderer);
-        SDL_DestroyWindow(b->window);
-        delete b;
+    if (!b->presentation) {
+        std::fprintf(stderr, "host_window: presentation texture: %s\n", SDL_GetError());
+        SDL_DestroyRenderer(b->renderer); SDL_DestroyWindow(b->window); delete b;
         return false;
     }
-    SDL_SetTextureBlendMode(b->texture, SDL_BLENDMODE_NONE);
+    b->texture = rp_sdl2_texture(b->presentation);
     std::fprintf(stderr, "host_window: upload_format=%s packing=%u hidden=%u focused=%u\n",
         SDL_GetPixelFormatName(b->texture_format), b->texture_format != SDL_PIXELFORMAT_RGB24 ? 1u : 0u,
         (SDL_GetWindowFlags(b->window) & SDL_WINDOW_HIDDEN) ? 1u : 0u,
         (SDL_GetWindowFlags(b->window) & SDL_WINDOW_INPUT_FOCUS) ? 1u : 0u);
 #if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(
-        b->texture,
-        b->linear_filter && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    rp_sdl2_set_linear(b->presentation, b->linear_filter && !b->integer_scale);
 #endif
 
 #if defined(GBARECOMP_RUNTIME_UI)
     if (!runtime_imgui_init(b)) {
-        SDL_DestroyTexture(b->texture);
+        rp_sdl2_destroy(b->presentation);
         SDL_DestroyRenderer(b->renderer);
         SDL_DestroyWindow(b->window);
         delete b;
@@ -2151,22 +2192,22 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
     // The host device receives stereo S16. Both playback modes convert from
     // the block's SOUNDBIAS rate; the initial device rate is only a preference.
     // The launcher's sample-rate choice (--audio-freq) still picks it.
-    const int want_freq = audio_freq > 0 ? audio_freq : 65536;
     SDL_AudioSpec want{};
-    want.freq     = want_freq;
+    want.freq     = audio_rate >= 8000 && audio_rate <= 96000 ? audio_rate : 65536;
     want.format   = AUDIO_S16SYS;
     want.channels = 2;
     want.samples  = 1024;  // ~15 ms callback quantum at 65 kHz
     const char* direct_audio_env = std::getenv("GBARECOMP_AUDIO_DIRECT");
     b->audio_direct =
-        direct_audio_env && *direct_audio_env && *direct_audio_env != '0';
+        direct_audio_env ? (*direct_audio_env && *direct_audio_env != '0') : direct_audio_;
     want.callback = b->audio_direct ? nullptr : gba_audio_callback;
     want.userdata = b->audio_direct ? nullptr : b;
     SDL_AudioSpec got{};
     const char* audio_device_env = std::getenv("GBARECOMP_AUDIO_DEVICE");
     const char* audio_device_name =
         audio_device_env && *audio_device_env ? audio_device_env : nullptr;
-    b->audio_dev = SDL_OpenAudioDevice(audio_device_name, /*iscapture=*/0,
+    // Capture taps the mix in push_audio_stereo_block(); no host device.
+    b->audio_dev = capturing ? 0 : SDL_OpenAudioDevice(audio_device_name, /*iscapture=*/0,
                                        &want, &got,
                                        SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     if (b->audio_dev && (got.channels != 2 || got.format != AUDIO_S16SYS || got.freq <= 0)) {
@@ -2174,6 +2215,8 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
         b->audio_dev = 0;
     }
     if (b->audio_dev != 0) {
+        std::fprintf(stderr, "host_window: audio requested=%dHz output=%dHz stereo S16\n",
+                     want.freq, got.freq);
         if (b->audio_direct) {
             b->audio_direct_rate = got.freq;
             std::fprintf(stderr,
@@ -2233,6 +2276,10 @@ void HostWindow::push_audio_stereo_block(const int16_t* samples, std::size_t cou
     if (!open_ || !impl_ || !samples || count == 0 || count > INT_MAX / 4 ||
         !(rate == 32768 || rate == 65536 || rate == 131072 || rate == 262144)) return;
     auto* b = static_cast<Backend*>(impl_);
+    if (gbarecomp::capture::requested()) {
+        gbarecomp::capture::on_audio(samples, count, rate);
+        return;
+    }
     if (b->audio_dev == 0) return;
 
     // Volume (launcher setting + VolumeUp/Down hotkeys): scale into scratch
@@ -2589,9 +2636,9 @@ void HostWindow::close() {
 #if defined(GBARECOMP_RUNTIME_UI)
     runtime_imgui_shutdown(b);
 #endif
-    destroy_sharp_texture(b);
+    rp_sdl2_reset_sharp(b->presentation);
     b->hd_gpu.reset();
-    if (b->texture)   SDL_DestroyTexture(b->texture);
+    if (b->texture)   rp_sdl2_destroy(b->presentation);
     if (b->renderer)  SDL_DestroyRenderer(b->renderer);
     if (b->window)    SDL_DestroyWindow(b->window);
     delete b;
@@ -2613,25 +2660,12 @@ bool HostWindow::set_surface_size(int base_w, int base_h) {
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
                 b->linear_filter ? "linear" : "nearest");
-    SDL_Texture* replacement = SDL_CreateTexture(
-        b->renderer, b->texture_format, SDL_TEXTUREACCESS_STREAMING,
-        base_w, base_h);
-    if (!replacement) {
-        std::fprintf(stderr,
-                     "host_window: dynamic SDL_CreateTexture failed: %s\n",
-                     SDL_GetError());
+    if (!rp_sdl2_resize(b->presentation, base_w, base_h)) {
+        std::fprintf(stderr, "host_window: dynamic presentation texture: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetTextureBlendMode(replacement, SDL_BLENDMODE_NONE);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(
-        replacement,
-        b->linear_filter && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
-#endif
-    SDL_DestroyTexture(b->texture);
-    destroy_sharp_texture(b);
-    b->texture = replacement;
-    b->presentation_source_w = b->presentation_source_h = 0;
+    rp_sdl2_reset_sharp(b->presentation);
+    b->texture = rp_sdl2_texture(b->presentation);
     b->base_w = base_w;
     b->base_h = base_h;
     b->expanded_view = base_w != 240 || base_h != 160;
@@ -2681,6 +2715,9 @@ bool HostWindow::drawable_size(int* width, int* height) const {
 }
 
 bool HostWindow::hd_jobs_available() {
+#if defined(GBARECOMP_ENABLE_HQ2X) && !defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    if (hqx_scale()) return false; // The optional filter needs the CPU picture.
+#endif
 #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
     if (!open_ || !impl_) return false;
     auto* b = static_cast<Backend*>(impl_);
@@ -2719,10 +2756,10 @@ bool HostWindow::readback_native(const std::shared_ptr<const gba::GbaNativeDrawF
                                 std::vector<uint8_t>& rgb) {
     if(!frame || !hd_jobs_available())return false;
     auto* b=static_cast<Backend*>(impl_);
-    if(b->native_frame!=frame) {
-        if(!b->hd_gpu->render_native(*frame,nullptr))return false;
-        b->native_frame=frame;
-    }
+    // Observers see exact unfiltered native sample positions, even when the
+    // visible surface uses an elective internal-resolution filter.
+    b->native_frame.reset();
+    if(!b->hd_gpu->render_native(*frame,nullptr,1))return false;
     return b->hd_gpu->readback_native(rgb);
 }
 bool HostWindow::present_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>& frame) {
@@ -2732,13 +2769,23 @@ bool HostWindow::present_native(const std::shared_ptr<const gba::GbaNativeDrawFr
         if(!b->hd_gpu->render_native(*frame,nullptr))return false;
         b->native_frame=frame;
     }
+#if defined(GBARECOMP_ENABLE_HQ2X)
+    if(hqx_scale()) {
+        std::vector<uint8_t> pixels;
+        if(!b->hd_gpu->readback_native(pixels))return false;
+        // HQx is a host post-filter over GPU-rendered hardware primitives.
+        // The normal presentation service retains color grading/filter order.
+        present(pixels.data(),frame->sampled_width(),frame->sampled_height());
+        return true;
+    }
+#endif
     auto* texture=b->hd_gpu->native_display(b->color_lut.get());
     if(!texture)return false;
 #if SDL_VERSION_ATLEAST(2,0,12)
     SDL_SetTextureScaleMode(texture,b->linear_filter && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
 #endif
     b->resident_frame=texture;
-    present(nullptr,240,160);
+    present(nullptr,frame->sampled_width(),frame->sampled_height());
     return true;
 }
 #endif
@@ -2753,41 +2800,20 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
     if (!rgb888 && !frame_texture) return;
     if (!sampled_w) sampled_w = unsigned(b->base_w);
     if (!sampled_h) sampled_h = unsigned(b->base_h);
+#if defined(GBARECOMP_ENABLE_HQ2X)
+    const unsigned hqx_factor = hqx_scale();
+    if (rgb888 && hqx_factor) {
+        if (const auto* filtered=b->hq2x.apply(rgb888,sampled_w,sampled_h,hqx_factor)) {
+            rgb888=filtered; sampled_w*=hqx_factor; sampled_h*=hqx_factor;
+        }
+    }
+#endif
     if (!frame_texture) {
         int texture_w = 0, texture_h = 0;
-        SDL_QueryTexture(b->texture, nullptr, nullptr, &texture_w, &texture_h);
-        if (b->presentation_source_w != sampled_w || b->presentation_source_h != sampled_h) {
-            unsigned upload_w = sampled_w, upload_h = sampled_h;
-            SDL_RendererInfo info{};
-            SDL_GetRendererInfo(b->renderer, &info);
-            const auto shrink = [&] {
-                upload_w = std::max(1u, upload_w / 2);
-                upload_h = std::max(1u, upload_h / 2);
-            };
-            while ((info.max_texture_width > 0 && upload_w > unsigned(info.max_texture_width)) ||
-                   (info.max_texture_height > 0 && upload_h > unsigned(info.max_texture_height))) shrink();
-            SDL_Texture* replacement = nullptr;
-            while (upload_w != unsigned(texture_w) || upload_h != unsigned(texture_h)) {
-                replacement = SDL_CreateTexture(b->renderer, b->texture_format,
-                    SDL_TEXTUREACCESS_STREAMING, int(upload_w), int(upload_h));
-                if (replacement) break;
-                if (upload_w == 1 && upload_h == 1)
-                    throw std::runtime_error("cannot allocate presentation texture");
-                shrink();
-            }
-            if (replacement) {
-                SDL_SetTextureBlendMode(replacement, SDL_BLENDMODE_NONE);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-                SDL_SetTextureScaleMode(replacement, b->linear_filter && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
-#endif
-                SDL_DestroyTexture(b->texture); destroy_sharp_texture(b);
-                b->texture = replacement;
-            }
-            texture_w = int(upload_w); texture_h = int(upload_h);
-            b->presentation_source_w = sampled_w; b->presentation_source_h = sampled_h;
-            std::fprintf(stderr, "host_window: render surface logical=%dx%d internal=%ux%u upload=%dx%d\n",
-                         b->base_w, b->base_h, sampled_w, sampled_h, texture_w, texture_h);
-        }
+        if (!rp_sdl2_prepare_source(b->presentation, sampled_w, sampled_h, 1,
+                                    &texture_w, &texture_h))
+            throw std::runtime_error("cannot allocate presentation texture");
+        b->texture = rp_sdl2_texture(b->presentation);
         // Large elective scales can exceed an older GPU's texture limit. Keep the
         // complete CPU raster and reduce only the upload, preserving logical view
         // and guest state. Remember the successful size instead of retrying a
@@ -2811,14 +2837,14 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
             const auto& lut = b->color_lut ? *b->color_lut : raw_lut;
             lut.map_packed8888(rgb888, b->packed_upload.data(), texture_w, texture_h,
                 b->texture_format == SDL_PIXELFORMAT_ABGR8888);
-            SDL_UpdateTexture(b->texture, nullptr, b->packed_upload.data(), texture_w * 4);
+            rp_sdl2_upload(b->presentation, b->packed_upload.data(), texture_w * 4);
         } else {
             if (b->color_lut && !b->color_lut->is_passthrough()) {
                 b->graded_fb.resize(size_t(texture_w) * texture_h * 3);
                 b->color_lut->map_rgb888(rgb888, b->graded_fb.data(), texture_w, texture_h);
                 rgb888 = b->graded_fb.data();
             }
-            SDL_UpdateTexture(b->texture, nullptr, rgb888, texture_w * 3);
+            rp_sdl2_upload(b->presentation, rgb888, texture_w * 3);
         }
         frame_texture = b->texture;
     } else note_present_for_health(b);
@@ -2828,7 +2854,8 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
     // navy lit for hours in the same place.
     SDL_SetRenderDrawColor(b->renderer, 0, 0, 0, 255);
 #else
-    SDL_SetRenderDrawColor(b->renderer, 7, 11, 20, 255);
+    SDL_SetRenderDrawColor(b->renderer, b->black_bars ? 0 : 7,
+                           b->black_bars ? 0 : 11, b->black_bars ? 0 : 20, 255);
 #endif
     SDL_RenderClear(b->renderer);
 #if defined(__ANDROID__)
@@ -2905,33 +2932,10 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
         if (layout.width > 0 && layout.height > 0) {
             const SDL_Rect destination = {
                 layout.x, layout.y, layout.width, layout.height};
-            bool sharp_presented = false;
             const int sharp_factor = b->sharp_filter && sampled_w == unsigned(b->base_w) && sampled_h == unsigned(b->base_h)
-                ? compute_sharp_prescale_factor(
-                      layout, b->base_w, b->base_h)
-                : 0;
-            if (sharp_factor > 0 &&
-                ensure_sharp_texture(b, sharp_factor) &&
-                SDL_SetRenderTarget(b->renderer, b->sharp_texture) == 0) {
-                const bool prescaled =
-                    SDL_RenderCopy(
-                        b->renderer, frame_texture, nullptr, nullptr) == 0;
-                const bool restored =
-                    SDL_SetRenderTarget(b->renderer, nullptr) == 0;
-                if (prescaled && restored) {
-                    sharp_presented =
-                        SDL_RenderCopy(
-                            b->renderer, b->sharp_texture, nullptr,
-                            &destination) == 0;
-                }
-            }
-            if (!sharp_presented) {
-                // Exact integer scales and unsupported render-target backends
-                // retain the crisp nearest path.
-                SDL_SetRenderTarget(b->renderer, nullptr);
-                SDL_RenderCopy(
-                    b->renderer, frame_texture, nullptr, &destination);
-            }
+                ? compute_sharp_prescale_factor(layout, b->base_w, b->base_h) : 0;
+            rp_sdl2_copy(b->presentation, frame_texture, nullptr, &destination,
+                         b->base_w, b->base_h, sharp_factor);
         }
     }
 #endif
@@ -2954,7 +2958,21 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
         SDL_SetRenderDrawBlendMode(b->renderer, SDL_BLENDMODE_NONE);
         SDL_RenderSetLogicalSize(b->renderer, logical_w, logical_h);
     }
-    render_host_layers(b);
+    if (!gbarecomp::capture::requested()) render_host_layers(b);
+    // Unattended capture: read back exactly what a window of this size shows.
+    const bool cap_frame = gbarecomp::capture::requested();
+    if (cap_frame) {
+        std::vector<uint8_t> rgb;
+        int ow = 0, oh = 0;
+        if (gbarecomp::capture::want_readback() &&
+            SDL_GetRendererOutputSize(b->renderer, &ow, &oh) == 0 && ow > 0 && oh > 0) {
+            rgb.resize(std::size_t(ow) * std::size_t(oh) * 3u);
+            if (SDL_RenderReadPixels(b->renderer, nullptr, SDL_PIXELFORMAT_RGB24, rgb.data(),
+                                     ow * 3) != 0)
+                rgb.clear();
+        }
+        gbarecomp::capture::on_frame(rgb.empty() ? nullptr : rgb.data(), ow, oh);
+    }
     // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
     // and stamp the DWM refresh counter into the cadence ring.
     if (b->cadence.active()) {
@@ -3137,12 +3155,11 @@ void HostWindow::set_linear_filter(bool enabled) {
     auto* b = static_cast<Backend*>(impl_);
     if (enabled && b->sharp_filter) {
         b->sharp_filter = false;
-        destroy_sharp_texture(b);
+        rp_sdl2_reset_sharp(b->presentation);
     }
     b->linear_filter = enabled;
 #if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(b->texture,
-        enabled && !b->integer_scale ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    rp_sdl2_set_linear(b->presentation, enabled && !b->integer_scale);
 #endif
 }
 
@@ -3155,7 +3172,7 @@ void HostWindow::set_integer_scale(bool enabled) {
     auto* b = static_cast<Backend*>(impl_);
     b->integer_scale = enabled;
 #if SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(b->texture, b->linear_filter && !enabled ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    rp_sdl2_set_linear(b->presentation, b->linear_filter && !enabled);
 #endif
     save_presentation_settings(b->launcher_config_path, b->integer_scale, b->scanlines, b->scanline_strength);
 #if !defined(__ANDROID__)
@@ -3306,6 +3323,10 @@ void HostWindow::save_audio_enhanced(bool enabled) {
     save_touch_config(b);
 }
 
+bool HostWindow::touch_controls_available() const {
+    return open_ && impl_ && static_cast<const Backend*>(impl_)->touch_controls;
+}
+
 bool HostWindow::touch_pad_visible() const {
     if (!open_ || !impl_) return false;
     return static_cast<const Backend*>(impl_)->pad_visible;
@@ -3349,6 +3370,11 @@ float HostWindow::px_per_mm() const {
 void HostWindow::set_presentation_anchor_top(bool anchor_top) {
     if (!open_ || !impl_) return;
     static_cast<Backend*>(impl_)->anchor_top = anchor_top;
+}
+
+void HostWindow::set_scene_presentation(bool anchor_top, bool black_bars) {
+    set_presentation_anchor_top(anchor_top);
+    if (open_ && impl_) static_cast<Backend*>(impl_)->black_bars = black_bars;
 }
 
 bool HostWindow::wait_for_foreground() {
@@ -3553,6 +3579,14 @@ HostWindow::Events HostWindow::pump() {
                     const uint16_t buttons =
                         (b->pad_visible && b->touch_controls)
                             ? pad_buttons_at(pad, px, py, b->px_per_mm) : 0;
+#if defined(GBARECOMP_RUNTIME_UI)
+                    if (menu_button_available(b) && pad.menu.contains(px, py)) {
+                        // This finger belongs to Settings, never to the guest.
+                        // The established menu handoff also consumes its Up.
+                        open_runtime_menu_from_touch(b);
+                        continue;
+                    }
+#endif
                     // The toggle wins over the pad so it can never be buried
                     // under a button (it is small and player-movable).
                     if (pad_toggle_available(b) &&
@@ -3573,7 +3607,8 @@ HostWindow::Events HostWindow::pump() {
                 touch->y = py;
                 if (touch->pad) {
                     // Sliding between pad buttons follows the finger.
-                    touch->buttons = pad_buttons_at(pad, px, py, b->px_per_mm);
+                    touch->buttons = b->pad_visible && b->touch_controls
+                        ? pad_buttons_at(pad, px, py, b->px_per_mm) : 0;
                 } else if (touch->routed) {
                     route(e.type == SDL_FINGERUP ? TouchPhase::Up : TouchPhase::Move);
                 } else if (touch->toggle) {
@@ -3707,14 +3742,16 @@ HostWindow::Events HostWindow::pump() {
     // any time, including while testing motion.
     if (b->controller && SDL_GameControllerGetAttached(b->controller)) {
 #if defined(GBARECOMP_GBA_PAD_BINDS)
-        for(int i=0;i<10;++i) {
+        /* Older UI pins supply ten sources; newer pins append ten alternate
+         * sources. Rebuild KEYINPUT from all held sources on every poll. */
+        for(int i=0;i<kRuiGbaPadSpec.count && i<20;++i) {
             bool pressed=b->pad_buttons[i]>=0 && SDL_GameControllerGetButton(
                 b->controller,(SDL_GameControllerButton)b->pad_buttons[i]);
             if(b->pad_axes[i]>=0) {
                 const int value=SDL_GameControllerGetAxis(b->controller,(SDL_GameControllerAxis)b->pad_axes[i]);
                 pressed|=b->pad_axis_dirs[i]>0?value>=b->pad_deadzone:value<=-b->pad_deadzone;
             }
-            if(pressed)keys&=static_cast<uint16_t>(~(1u<<kRuiGbaKeyBits[i]));
+            if(pressed)keys&=static_cast<uint16_t>(~(1u<<kRuiGbaKeyBits[i%10]));
         }
 #else
         const struct {
@@ -3733,7 +3770,7 @@ HostWindow::Events HostWindow::pump() {
             {9, SDL_CONTROLLER_BUTTON_LEFTSHOULDER},
         };
         for (const auto& binding : pad_map) {
-            if (SDL_GameControllerGetButton(b->controller, binding.button))
+            if (assist_pad_down(b->controller, 1 + binding.button))
                 keys &= static_cast<uint16_t>(~(1u << binding.bit));
         }
 #endif
@@ -3866,11 +3903,15 @@ HostWindow::~HostWindow() = default;
 
 bool HostWindow::is_available() { return false; }
 
+void HostWindow::report_graphics_error(const char* reason) {
+    std::fprintf(stderr, "[gbarecomp:graphics] %s\n", reason ? reason : "Graphics are unavailable.");
+}
+
 bool HostWindow::open(int /*scale*/, int /*base_w*/, int /*base_h*/,
                       const char* /*title*/, const char* /*screen*/,
                       bool /*linear_filter*/, bool /*sharp_filter*/,
-                      bool /*resize_driven_view*/, int /*audio_freq*/,
-                      bool /*freely_resizable_window*/) {
+                      bool /*resize_driven_view*/,
+                      bool /*freely_resizable_window*/, int /*audio_rate*/) {
     std::fprintf(stderr,
                  "host_window: built without SDL2; --window unavailable\n");
     return false;
@@ -3926,6 +3967,7 @@ void HostWindow::set_runtime_ui(RecompRuntimeUi* /*ui*/) {}
 void HostWindow::configure_touch(bool /*policy*/, std::uint32_t /*claims*/,
                                  int /*pad_default*/, bool /*emulate_touch*/) {}
 void HostWindow::set_touch_config_dir(const char* /*dir*/) {}
+bool HostWindow::touch_controls_available() const { return false; }
 bool HostWindow::touch_pad_visible() const { return false; }
 void HostWindow::set_touch_pad_visible(bool /*visible*/) {}
 void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t,
@@ -3933,6 +3975,7 @@ void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t,
 void HostWindow::set_host_overlay(void (*)(HostOverlay*)) {}
 float HostWindow::px_per_mm() const { return 96.0f / 25.4f; }
 void HostWindow::set_presentation_anchor_top(bool) {}
+void HostWindow::set_scene_presentation(bool, bool) {}
 bool HostWindow::wait_for_foreground() { return false; }
 void HostWindow::haptic_pulse(int, float) {}
 void host_haptic_pulse(int, float) {}

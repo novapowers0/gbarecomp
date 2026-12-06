@@ -1,4 +1,5 @@
 #include "gba_ppu.h"
+#include "gpu_fixture.h"
 #include "gba_ui_layers.h"
 #include <algorithm>
 #include <array>
@@ -22,7 +23,7 @@ int main() {
     std::array<unsigned char, 0x400> io{}, palette{}, oam{};
     std::vector<unsigned char> vram(0x18000), reference_ui(pixels * 3), reference_world(pixels * 3);
     std::vector<unsigned char> ui(pixels * 3), world(pixels * 3), opacity(pixels);
-    auto reference = std::make_unique<gba::GbaPpu>();
+    auto reference = std::make_unique<test_gpu::Ppu>();
     const std::array<gba::GbaUiLayerJob::Rect, 3> clipped{{{-7, -3, 93, 72}, {50, 40, 114, 93}, {197, 101, 43, 59}}};
     const std::array<gba::GbaUiLayerJob::Rect, 1> full{{{0, 0, 240, 160}}};
     for (unsigned scene = 0; scene < 96; ++scene) {
@@ -76,7 +77,15 @@ int main() {
                   "UI pixels differ", scene, pixel);
             check(std::equal(world.data() + pixel * 3, world.data() + pixel * 3 + 3, reference_world.data() + pixel * 3),
                   "world pixels differ", scene, pixel);
-            const unsigned tx = (x + u16(io.data() + 0x10)) & 255, ty = (y + u16(io.data() + 0x12)) & 255;
+            // BG mosaic groups screen coordinates before applying scroll.
+            unsigned sample_x = x, sample_y = y;
+            if (cnt & 0x40) {
+                const unsigned mosaic = u16(io.data() + 0x4c);
+                sample_x -= sample_x % ((mosaic & 15) + 1);
+                sample_y -= sample_y % (((mosaic >> 4) & 15) + 1);
+            }
+            const unsigned tx = (sample_x + u16(io.data() + 0x10)) & 255;
+            const unsigned ty = (sample_y + u16(io.data() + 0x12)) & 255;
             const unsigned entry = u16(vram.data() + screen + ((ty / 8) * 32 + tx / 8) * 2);
             const unsigned px = entry & 0x400 ? 7 - (tx & 7) : tx & 7;
             const unsigned py = entry & 0x800 ? 7 - (ty & 7) : ty & 7;

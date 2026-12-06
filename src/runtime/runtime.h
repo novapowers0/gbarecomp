@@ -10,12 +10,29 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include "../armv4t/native_program.h"
 
 #include "cheat_engine.h"
 
 namespace gbarecomp {
 struct GbaNetplayLaunch;
 struct ViewGeometry;
+
+enum class ModRomDataResult { Unchanged, Prepared, Failed, PreparedNativeProgram };
+
+// Code-changing mods must name a separately generated immutable program for
+// the exact prepared image. This is not a data-only alias or patch importer.
+struct ModNativeProgramProfile {
+    const char* rom_sha1;
+    const RuntimeNativeProgram* program;
+    // Safe filename component; applied only to the default battery path.
+    // An explicit --save/TOML path remains an intentional player choice.
+    const char* save_namespace;
+    // Owning staged Mods feature, used only to route preboot native-save UI.
+    const char* package_id = nullptr;
+    const char* feature_id = nullptr;
+};
 
 struct TouchFrameInfo;   // touch_input.h
 class HostOverlay;       // host_overlay.h
@@ -62,6 +79,10 @@ struct GbaEditField {
 };
 
 struct RunOptions {
+    // Title data: false while this title needs firmware services outside the
+    // native catalog. HLE remains selected; a supplied image services the gaps.
+    bool bios_free_supported = false;
+    bool cartridge_gyro = false;
     // Optional adapter installed by games that link gbarecomp_netplay.
     std::shared_ptr<GbaNetplayLaunch> netplay;
     const char*   builtin_game_name = nullptr;
@@ -80,6 +101,20 @@ struct RunOptions {
     // Packages target this stable ID plus builtin_rom_sha1 and may activate
     // only trusted callbacks statically registered by the game executable.
     const char* mod_game_id = nullptr;
+    // Optional trusted, offline data-only preparation. Called once after the
+    // original cartridge and selected mod assets have been verified, before
+    // any guest execution. The buffer is the process-local ROM image; its
+    // original target identity is retained separately. Prepared requires all
+    // generated code,
+    // literals and copied routines to remain unchanged. PreparedNativeProgram
+    // instead requires an exact compiled profile from mod_native_programs.
+    // A prepared image receives its own snapshot/replay/cache identity. The
+    // original cartridge file is never written. Online boot bypasses mods.
+    ModRomDataResult (*prepare_mod_rom_data)(std::uint8_t* data,
+                                            std::size_t size,
+                                            const char** error) = nullptr;
+    const ModNativeProgramProfile* mod_native_programs = nullptr;
+    std::size_t mod_native_program_count = 0;
     // Make a view feature authoritative over legacy TOML, CLI, and environment
     // inputs, including its fixed/initial width request. Games with unrelated
     // catalogs leave this false.
@@ -127,6 +162,7 @@ struct RunOptions {
     struct PresentationRequest {
         bool native_view = false;
         bool anchor_top = false;
+        bool black_bars = false;
     };
     void (*presentation_request)(PresentationRequest* request) = nullptr;
 
@@ -144,6 +180,11 @@ struct RunOptions {
     // native game image aspect-correct with letter/pillar boxing.
     bool freely_resizable_window = false;
 
+    // Presentation/audio requirements declared by the title, without modifying
+    // process environment shared with other launches.
+    bool present_in_place = true;
+    bool direct_audio = false;
+
     // Player-facing diagnostics. The counter reports actual presents per
     // second in the native window title; games may ship it enabled while
     // retaining the shared hotkey/menu toggle.
@@ -153,6 +194,9 @@ struct RunOptions {
     // its resource bounds; the implementation remains engine-owned and
     // reusable. Slot hotkeys continue to cover 1-9, while menus can reach 10.
     bool expose_assist_tools = false;
+    // Optional archive import, requiring a build with GBARECOMP_ROM_ARCHIVES.
+    // Decoding never extracts files or replaces the player's selected path.
+    bool enable_rom_archives = false;
     bool assist_tools_enabled_by_default = true;
     // Always-on diagnostic replay capture for interactive windowed sessions
     // (docs/DIAGNOSTIC_REPLAY.md). Players opt out with GBARECOMP_DIAGNOSTICS=0
@@ -326,6 +370,10 @@ struct RunOptions {
     // player-facing value remains centered on 1.00x.
     float gyro_sensitivity_calibration = 1.0f;
 
+    // Player config, keybinds and diagnostics. Null keeps the executable
+    // directory, the historical behaviour.
+    const char* config_dir = nullptr;
+
     // ---- pre-boot launcher identity (launcher_seam.h, RECOMP_LAUNCHER builds) --
     // Consumed by the recomp-ui launcher seam a game's main() runs BEFORE
     // run_game(); the runtime itself never reads these. All optional.
@@ -336,7 +384,8 @@ struct RunOptions {
     const char* launcher_game_config = nullptr;
     // Actual title package/build metadata, shown by opted-in recomp-ui pins.
     const char* launcher_game_version = nullptr;
-    // Optional launcher state/cache filenames, relative to the executable dir.
+    // Optional launcher state/cache filenames, relative to config_dir (or the
+    // executable directory when config_dir is null). Absolute filenames win.
     // Multi-variant repos can use these to keep side-by-side launchers from
     // sharing one config.ini / rom.cfg in the same build output directory.
     const char* launcher_config_filename = nullptr;
@@ -347,6 +396,9 @@ struct RunOptions {
                                                 // [save].path); null => <rom>.sav
                                                 // derived from the seeded ROM
     std::size_t launcher_native_save_bytes = 0; // optional raw native import size
+    // The host supplies its own guarded native-save exchange (e.g. Android
+    // documents). Omit the legacy launcher SRAM Import/Clear descriptor.
+    bool launcher_native_save_managed_externally = false;
     // Opt into recomp-ui's verified IPS/IPS32/BPS source-ROM patch surface.
     // Patched images are generated under the executable's mods/rom-patches
     // cache; the original ROM and patch file are never modified.
@@ -393,12 +445,23 @@ struct RunOptions {
     const char* const*   launcher_aspect_labels = nullptr;
     const std::uint16_t* launcher_aspect_view_widths = nullptr;
     int                  launcher_num_aspects = 0;
+    // Initial vocabulary index only; a saved player choice always wins.
+    int                  launcher_default_aspect_index = 0;
     // Box-art image path relative to the assets dir staged next to the exe;
     // null => the launcher's default "assets/img/boxart.tga". Multi-variant
     // repos stage one file per variant (e.g. "assets/img/boxart_firered.tga").
     const char* launcher_boxart = nullptr;
 };
 
+// Read only the same config/region overlays and CLI save override as boot.
+// Empty result means the cartridge/profile-derived default; no game or UI runs.
+bool resolve_native_save_override(int argc, char** argv, const RunOptions& options,
+                                  std::string* path, std::string* error);
+
 int run_game(int argc, char** argv, const RunOptions& opts = {});
+
+// The launcher uses this to decide whether an empty BIOS selection can Play.
+bool has_recompiled_bios();
+bool requires_bios_image(const RunOptions* options = nullptr);
 
 }  // namespace gbarecomp

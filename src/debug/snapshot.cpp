@@ -1,3 +1,4 @@
+#include <recomp_persistence/atomic_file.h>
 // snapshot.cpp — save-state container orchestrator. See snapshot.h.
 //
 // Container layout (all little-endian):
@@ -31,6 +32,9 @@
 #include "runtime_bus_bridge.h"
 #include "runtime_context.h"
 
+// Defined in runtime_arm.cpp: 0 while the firmware boot intro runs.
+extern "C" uint32_t g_bios_cart_started;
+
 namespace gbarecomp::debug {
 
 namespace {
@@ -63,6 +67,11 @@ constexpr std::size_t kRomSha1Len = 40;
 // scheduler values come from META, as the v2 runtime restored them).
 // BUS0/IO_0/SAV0/PPU0/META are byte-identical between the two versions.
 constexpr uint32_t kLegacyV2SnapshotVersion = 2;
+// Fork: snapshot v6 (written by this game's builds from the November 2026
+// sync, v0.0.8) has the same section layout as the GPU build's v7: PPU0
+// carries the same fixed-size framebuffer payload (v7 writes it blank and
+// ignores it on load) and BUS0's trailing BIOS-prefetch word is optional.
+constexpr uint32_t kLegacyV6SnapshotVersion = 6;
 
 // Copy up to 40 hex chars of `sha1` into `buf[40]`, zero-padding the
 // remainder. Shared by the write path and the load-time gate compare.
@@ -127,6 +136,7 @@ bool deserialize_cpu(SnapshotReader& r, bool commit) {
     if (!r.ok() || r.remaining() != 0) return false;
     if (commit) {
         g_cpu = cpu;
+        if (cpu.R[15] >= 0x02000000u) g_bios_cart_started = 1;  // restored past the boot intro
         runtime_call_stack_restore(entries.data(), depth);
         runtime_restore_swi_context(swi);
     }
@@ -202,28 +212,8 @@ bool save_state(const char* path, const SnapshotContext& ctx, std::string* err) 
     std::vector<uint8_t> blob;
     if (!save_state_bytes(&blob, ctx, err)) return false;
 
-    // Atomic write, same scheme as the runtime battery flush: a crash mid-write
-    // loses only the sibling temp file, never the previous slot contents, and a
-    // browser storage sync can never persist a half-written state.
-    const std::string tmp = std::string(path) + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            if (err) *err = "snapshot: cannot open for write: " + tmp;
-            return false;
-        }
-        f.write(reinterpret_cast<const char*>(blob.data()),
-                static_cast<std::streamsize>(blob.size()));
-        f.close();
-        if (!f) {
-            if (err) *err = "snapshot: write failed: " + tmp;
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-    if (!replace_file_preserving(tmp, path, err)) {
-        if (err) *err = "snapshot: " + *err;
+    if (!recomp_atomic_file_store(path, blob.data(), blob.size())) {
+        if (err) *err = "snapshot: atomic publication failed: " + std::string(path);
         return false;
     }
     return true;
@@ -251,7 +241,9 @@ bool load_state_bytes(const uint8_t* data, std::size_t size,
     }
     uint32_t version = head.u32();
     const bool legacy_v2 = version == kLegacyV2SnapshotVersion;
-    if (version != kSnapshotVersion && !legacy_v2) {
+    const bool legacy_v6 = kSnapshotVersion == 7 &&
+                           version == kLegacyV6SnapshotVersion;
+    if (version != kSnapshotVersion && !legacy_v2 && !legacy_v6) {
         if (err) {
             *err = "snapshot: version mismatch (file v" +
                    std::to_string(version) + ", runtime v" +

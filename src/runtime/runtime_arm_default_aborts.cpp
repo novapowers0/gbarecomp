@@ -160,8 +160,7 @@ bool self_heal_verbose() {
 }
 
 void reject_strict_interpreter(uint32_t pc,const char* path) {
-    const char* value=std::getenv("GBARECOMP_STRICT_STATIC");
-    if (!value || !value[0] || value[0]=='0') return;
+    if (!GBARECOMP_QA_STOP) return;
     std::fprintf(stderr,"runtime_arm: STRICT_STATIC %s interpreter execution for "
         "pc=0x%08X is forbidden; use verified AOT coverage.\n",path,pc);
     runtime_trace_dump_recent(96);
@@ -230,6 +229,9 @@ std::uint32_t self_heal_distinct_misses() {
 }
 
 std::uint64_t self_heal_interpreted_insns() { return g_interp_insns; }
+void self_heal_restore_interpreted_insns(std::uint64_t count) {
+    g_interp_insns = count;
+}
 
 }  // namespace gbarecomp
 
@@ -1237,6 +1239,12 @@ extern "C" void runtime_force_interp_step(void) {
 extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
     const std::uint32_t entry_pc = target_pc & ~1u;
     const bool entry_thumb = (g_cpu.cpsr & CPSR_T_BIT) != 0;
+    if (entry_pc < 0x00004000u) {
+        if (const auto* bus = gbarecomp::active_bus(); bus && bus->native_bios()) {
+            fatal_abort("runtime_arm: native BIOS service is missing at 0x%08X (%s).\n",
+                        entry_pc, entry_thumb ? "Thumb" : "ARM");
+        }
+    }
     static bool miss_ewram_captured = false;
     static bool miss_iwram_captured = false;
     if (!miss_ewram_captured &&
@@ -1269,9 +1277,7 @@ extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
             }
         }
     }
-    const char* strict_env = std::getenv("GBARECOMP_STRICT_STATIC");
-    const bool strict_static =
-        strict_env && strict_env[0] != '\0' && strict_env[0] != '0';
+    const bool strict_static = GBARECOMP_QA_STOP != 0;
     if (strict_static) {
         fatal_abort("runtime_arm: STRICT_STATIC dispatch miss for pc=0x%08X (%s) — "
             "interpreter and overlay fallback are disabled. Add reviewed "

@@ -8,6 +8,7 @@
 // interpreter's case in src/armv4t/interpreter.cpp.
 
 #include "runtime_arm.h"
+#include "runtime_stats.h"
 #include "runtime_context.h"
 #include "symbol_lookup.h"
 
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 #if defined(GBARECOMP_DETAILED_PHASE_PROFILE)
 #include <chrono>
 #endif
@@ -34,20 +36,50 @@
 
 // Forward decls of the per-game dispatch table. Each game's
 // generated/dispatch_table.cpp defines these.
-struct DispatchEntry {
-    uint32_t addr;
-    uint8_t thumb;
-    uint8_t resume;
-    void (*fn)(void);
-};
+#include "native_program.h"
+#include "../gba/gba_matrix_memory.h"
 extern "C" const DispatchEntry kDispatchTable[];
 extern "C" const unsigned kDispatchTableLen;
+namespace {
+const RuntimeNativeProgram* g_selected_native_program = nullptr;
+const RuntimeNativeImageDependencies* g_original_image_dependencies = nullptr;
+bool g_original_cart_instruction_accounting = false;
+bool g_bios_instruction_accounting = false;
+const DispatchEntry* cart_dispatch() {
+    return g_selected_native_program ? g_selected_native_program->dispatch : kDispatchTable;
+}
+unsigned cart_dispatch_count() {
+    return g_selected_native_program ? g_selected_native_program->dispatch_count : kDispatchTableLen;
+}
+}
+
+extern "C" void runtime_register_native_image_dependencies(
+        const RuntimeNativeImageDependencies* dependencies) {
+    g_original_image_dependencies = dependencies;
+}
+extern "C" const RuntimeNativeImageDependencies* runtime_native_image_dependencies() {
+    return g_selected_native_program ? g_selected_native_program->image_dependencies
+                                     : g_original_image_dependencies;
+}
 
 // BIOS dispatch table. Lives in src/runtime/generated_bios/
 // bios_dispatch_table.cpp — placeholder until `gba_recompile --bios`
 // is run. runtime_dispatch consults this FIRST for PC < 0x4000.
 extern "C" const DispatchEntry kBiosDispatchTable[];
 extern "C" const unsigned kBiosDispatchTableLen;
+
+extern "C" uint64_t g_runtime_compiled_guest_instructions = 0;
+extern "C" void runtime_register_compiled_guest_instruction_accounting(
+        bool bios, bool available) {
+    if (bios) g_bios_instruction_accounting = available;
+    else g_original_cart_instruction_accounting = available;
+}
+extern "C" bool runtime_compiled_guest_instruction_accounting_available() {
+    const bool cart = g_selected_native_program
+        ? g_selected_native_program->guest_instruction_accounting
+        : g_original_cart_instruction_accounting;
+    return cart && (kBiosDispatchTableLen == 0 || g_bios_instruction_accounting);
+}
 
 // Stage-2 self-heal third dispatch tier. Defined in the runtime lib
 // (src/runtime/overlay_loader.cpp); test binaries that link only
@@ -65,12 +97,18 @@ extern "C" RuntimeThumbAluImmediateOverride
 extern "C" RuntimeBusReadOverride g_runtime_bus_read_override = nullptr;
 extern "C" RuntimeBusWriteOverride g_runtime_bus_write_override = nullptr;
 extern "C" RuntimeRamDispatchHook g_runtime_ram_dispatch_hook = nullptr;
+extern "C" RuntimeMp2kDispatchHook g_runtime_mp2k_dispatch_hook = nullptr;
 extern "C" RuntimeRamCodeView g_runtime_ram_code_view = nullptr;
 extern "C" RuntimeNativeRamCodeSource g_runtime_native_ram_code_source = {};
 extern "C" RuntimeDispatchObserver g_runtime_dispatch_observer = nullptr;
 extern "C" uint32_t g_runtime_observed_pcs[RUNTIME_MAX_OBSERVED_PCS] = {};
 extern "C" unsigned g_runtime_observed_pc_count = 0;
 extern "C" RuntimeForceInterpHook g_runtime_force_interp_hook = nullptr;
+// Block CPU timing: nonzero asks block-timed generated code for an instruction
+// boundary (see runtime_arm.h). Production sets it in runtime_bus_bridge.cpp.
+extern "C" uint32_t g_runtime_slow_path = 0;
+// 0 while the firmware boot intro runs; set at the first cartridge dispatch.
+extern "C" uint32_t g_bios_cart_started = 1;
 extern "C" int g_runtime_force_interp_step_active = 0;
 extern "C" int g_runtime_force_interp_iwram = 0;
 extern "C" int runtime_force_interp_pc(uint32_t pc, int thumb) {
@@ -91,11 +129,13 @@ gbarecomp::RuntimeArmContext* g_resumable_context = nullptr;
 bool g_return_yield = false, g_dispatch_suspended = false;
 std::uint32_t g_suspended_pc = 0;
 
+#if GBARECOMP_DEBUG_RINGS
 constexpr uint32_t kTraceSize = 4096u;
 RuntimeTraceEntry g_trace[kTraceSize] = {};
 uint32_t g_trace_write = 0;
 uint32_t g_trace_count = 0;
 uint32_t g_trace_seq = 0;
+#endif
 
 constexpr uint32_t kCallReturnStackSize = 1024u;
 uint32_t g_call_return_stack[kCallReturnStackSize] = {};
@@ -139,33 +179,16 @@ const char* trace_kind_name(uint32_t kind) {
     }
 }
 
-bool env_flag_enabled(const char* name) {
-    const char* value = std::getenv(name);
-    return value && value[0] != '\0' && value[0] != '0';
-}
-
-bool env_present(const char* name) {
-    return std::getenv(name) != nullptr;
-}
-
-bool trace_enabled_from_env() {
-    return env_flag_enabled("GBARECOMP_RUNTIME_TRACE") ||
-           env_present("GBARECOMP_TRACE_ON_DISPATCH_MISS") ||
-           env_present("GBARECOMP_ABORT_ON_BIOS_WRITE") ||
-           env_present("GBARECOMP_ABORT_ON_MEM_WRITE_ADDR") ||
-           env_present("GBARECOMP_ABORT_ON_MEM_READ_HIGH") ||
-           env_present("GBARECOMP_ABORT_AFTER_BRANCHES") ||
-           env_present("GBARECOMP_ABORT_ON_BRANCH_PC");
-}
-
 }  // namespace
 
 extern "C" unsigned g_runtime_trace_enabled =
-    trace_enabled_from_env() ? 1u : 0u;
+    GBARECOMP_DEBUG_RINGS ? 1u : 0u;
 
 extern "C" void runtime_trace_event(uint32_t kind, uint32_t pc,
                                      uint32_t addr, uint32_t value,
                                      uint32_t aux) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!g_runtime_trace_enabled) return;
     RuntimeTraceEntry& e = g_trace[g_trace_write];
     e.seq = ++g_trace_seq;
@@ -310,23 +333,35 @@ extern "C" void runtime_trace_event(uint32_t kind, uint32_t pc,
         runtime_trace_dump_recent(160);
         std::abort();
     }
+
+#else
+
+#endif
 }
 
 extern "C" void runtime_trace_reset(void) {
+#if GBARECOMP_DEBUG_RINGS
+
     g_trace_write = 0;
     g_trace_count = 0;
     g_trace_seq = 0;
     g_runtime_cycles = 0;  // cycle clock shares the machine-reset lifecycle
-    g_runtime_trace_enabled = trace_enabled_from_env() ? 1u : 0u;
+    g_runtime_trace_enabled = GBARECOMP_DEBUG_RINGS ? 1u : 0u;
     // Arm per-instruction fingerprinting for the whole run if requested, so the
     // ring is always-on from reset (no arm-then-run latency gap) and we query it
     // after the fact. Also settable via the TCP `insn_trace` command.
     const char* it = std::getenv("GBARECOMP_INSN_TRACE");
     g_runtime_insn_trace = (it && it[0] && it[0] != '0') ? 1u : 0u;
     runtime_fp_reset();
+
+#else
+    g_runtime_cycles = 0; g_runtime_trace_enabled = 0; g_runtime_insn_trace = 0;
+#endif
 }
 
 extern "C" void runtime_trace_dump_recent(uint32_t max_entries) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (max_entries > g_trace_count) max_entries = g_trace_count;
     std::fprintf(stderr, "runtime_trace: last %u event(s)\n", max_entries);
     uint32_t start = (g_trace_write + kTraceSize - max_entries) % kTraceSize;
@@ -362,10 +397,16 @@ extern "C" void runtime_trace_dump_recent(uint32_t max_entries) {
                      e.addr, databuf, e.value, e.aux, e.r0, e.r1, e.r2, e.r3,
                      e.r4, e.r5, e.r12, e.r13, e.r14);
     }
+
+#else
+
+#endif
 }
 
 extern "C" uint32_t runtime_trace_copy_recent(RuntimeTraceEntry* out,
                                                uint32_t max_entries) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!out || max_entries == 0 || !g_runtime_trace_enabled) return 0;
     if (max_entries > g_trace_count) max_entries = g_trace_count;
     uint32_t start = (g_trace_write + kTraceSize - max_entries) % kTraceSize;
@@ -373,6 +414,10 @@ extern "C" uint32_t runtime_trace_copy_recent(RuntimeTraceEntry* out,
         out[i] = g_trace[(start + i) % kTraceSize];
     }
     return max_entries;
+
+#else
+    return 0;
+#endif
 }
 
 // ── Per-instruction fingerprint ring ───────────────────────────────
@@ -395,6 +440,7 @@ extern "C" uint32_t g_runtime_resume_pc = 0u;
 // SVC-mode exception entry; a return of 1 means the SWI was serviced in HLE and
 // the guest resumes at LR with no BIOS dispatch. 0 falls through to LLE.
 extern "C" int (*g_bios_hle_hook)(uint32_t swi_num) = nullptr;
+extern "C" int (*g_bios_hle_dispatch_hook)(uint32_t pc, int thumb) = nullptr;
 
 namespace {
 // ~8M instructions of history (~60+ PPU-frames). The recomp runs several frames
@@ -403,13 +449,17 @@ namespace {
 // the MC-HP-002 divergence onset (~f3644, deep in the run) needs a wider window
 // so one dump spans both the pre-divergence anchor and the first divergent insn.
 // 80 bytes/entry → ~640 MB, only touched when armed (GBARECOMP_INSN_TRACE=1).
+#if GBARECOMP_DEBUG_RINGS
 constexpr uint32_t kFpSize = 1u << 23;
 RuntimeFpEntry* g_fp = nullptr;       // lazily allocated on first arm
 uint32_t        g_fp_write = 0;
 uint32_t        g_fp_count = 0;
+#endif
 }  // namespace
 
 extern "C" void runtime_insn_fp(void) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!g_fp) {
         g_fp = static_cast<RuntimeFpEntry*>(
             std::calloc(kFpSize, sizeof(RuntimeFpEntry)));
@@ -422,6 +472,10 @@ extern "C" void runtime_insn_fp(void) {
     for (int i = 0; i < 16; ++i) e.r[i] = g_cpu.R[i];
     g_fp_write = (g_fp_write + 1u) % kFpSize;
     if (g_fp_count < kFpSize) ++g_fp_count;
+
+#else
+
+#endif
 }
 
 // ── SWI-return continuation ledger (issue #30 R1 containment) ────────
@@ -480,14 +534,28 @@ static void swi_ledger_push(uint32_t continuation, uint32_t return_pc) {
 }
 
 extern "C" void runtime_fp_reset(void) {
+#if GBARECOMP_DEBUG_RINGS
+
     g_fp_write = 0;
     g_fp_count = 0;
     // Trace reset also runs after load; execution continuations survive it.
+
+#else
+
+#endif
 }
 
-extern "C" uint32_t runtime_fp_count(void) { return g_fp_count; }
+extern "C" uint32_t runtime_fp_count(void) {
+#if GBARECOMP_DEBUG_RINGS
+ return g_fp_count;
+#else
+    return 0;
+#endif
+}
 
 extern "C" uint32_t runtime_fp_save_file(const char* path) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!path || !g_fp || g_fp_count == 0) return 0;
     std::FILE* f = std::fopen(path, "wb");
     if (!f) return 0;
@@ -503,6 +571,10 @@ extern "C" uint32_t runtime_fp_save_file(const char* path) {
     }
     std::fclose(f);
     return g_fp_count;
+
+#else
+    return 0;
+#endif
 }
 
 // Dump the LAST `n` fingerprint records (oldest-first within the window) as a
@@ -515,6 +587,8 @@ extern "C" uint32_t runtime_fp_save_file(const char* path) {
 // the game thread at the watchdog trip, so this is single-threaded w.r.t. the
 // ring writes.
 extern "C" uint32_t runtime_fp_save_tail_csv(const char* path, uint32_t n) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!path || !g_fp || g_fp_count == 0) return 0;
     if (n == 0 || n > g_fp_count) n = g_fp_count;
     std::FILE* f = std::fopen(path, "w");
@@ -532,6 +606,10 @@ extern "C" uint32_t runtime_fp_save_tail_csv(const char* path, uint32_t n) {
     }
     std::fclose(f);
     return n;
+
+#else
+    return 0;
+#endif
 }
 
 // Filter the insn-fingerprint ring by guest PC: collect up to `max_hits`
@@ -541,6 +619,8 @@ extern "C" uint32_t runtime_fp_save_tail_csv(const char* path, uint32_t n) {
 // the ring armed (GBARECOMP_INSN_TRACE) — empty otherwise.
 extern "C" uint32_t runtime_fp_query_pc(uint32_t pc, uint32_t max_hits,
                                         unsigned long long* out_cycles) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!g_fp || g_fp_count == 0 || !out_cycles || max_hits == 0) return 0;
     uint32_t start = (g_fp_write + kFpSize - g_fp_count) % kFpSize;
     uint32_t found = 0;
@@ -549,6 +629,10 @@ extern "C" uint32_t runtime_fp_query_pc(uint32_t pc, uint32_t max_hits,
         if (e.pc == pc) out_cycles[found++] = e.cycles;
     }
     return found;
+
+#else
+    return 0;
+#endif
 }
 
 // Read-only current recompiled-CPU PC, for always-on observability taps that
@@ -565,17 +649,21 @@ extern "C" uint32_t runtime_current_pc(void) { return g_cpu.R[15]; }
 // `from_halt` flag distinguishes the wake-from-HALT delayed path from the
 // running immediate path. Dumped as CSV on exit when GBARECOMP_IRQ_LOG is set.
 namespace {
+#if GBARECOMP_DEBUG_RINGS
 constexpr uint32_t kIrqLogSize = 1u << 17;   // 131072 vectors (~32k+ frames)
 using IrqLogEntry = RuntimeIrqLogEntry;       // public type (runtime_arm.h)
 IrqLogEntry* g_irq_log = nullptr;
 uint32_t     g_irq_log_write = 0;
 uint32_t     g_irq_log_count = 0;
+#endif
 }  // namespace
 // Set by runtime_tick's wake-from-HALT path just before runtime_irq; cleared
 // after. Tells the log whether this vector woke the CPU from HALT.
 extern "C" uint32_t g_runtime_irq_from_halt = 0;
 
 extern "C" void runtime_irq_log_record(uint32_t src, uint32_t ret, uint32_t cpsr) {
+#if GBARECOMP_DEBUG_RINGS
+
     // Always-on ring (Release too): recording is unconditional so the live
     // irq_cap TCP query always has the window of interest without arming. The
     // env GBARECOMP_IRQ_LOG only governs the separate on-exit CSV dump. Purely
@@ -593,9 +681,15 @@ extern "C" void runtime_irq_log_record(uint32_t src, uint32_t ret, uint32_t cpsr
     e.from_halt = g_runtime_irq_from_halt;
     g_irq_log_write = (g_irq_log_write + 1u) % kIrqLogSize;
     if (g_irq_log_count < kIrqLogSize) ++g_irq_log_count;
+
+#else
+
+#endif
 }
 
 extern "C" uint32_t runtime_irq_log_save_file(const char* path) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!path || !g_irq_log || g_irq_log_count == 0) return 0;
     std::FILE* f = std::fopen(path, "wb");
     if (!f) return 0;
@@ -608,14 +702,26 @@ extern "C" uint32_t runtime_irq_log_save_file(const char* path) {
     }
     std::fclose(f);
     return g_irq_log_count;
+
+#else
+    return 0;
+#endif
 }
 
-extern "C" uint32_t runtime_irq_log_count(void) { return g_irq_log_count; }
+extern "C" uint32_t runtime_irq_log_count(void) {
+#if GBARECOMP_DEBUG_RINGS
+ return g_irq_log_count;
+#else
+    return 0;
+#endif
+}
 
 // Copy the most recent `max` IRQ-vector entries (oldest-first within the
 // window) for the live irq_cap TCP query. Non-mutating.
 extern "C" uint32_t runtime_irq_log_copy_recent(RuntimeIrqLogEntry* out,
                                                 uint32_t max) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!out || max == 0 || !g_irq_log || g_irq_log_count == 0) return 0;
     if (max > g_irq_log_count) max = g_irq_log_count;
     uint32_t start = (g_irq_log_write + kIrqLogSize - max) % kIrqLogSize;
@@ -623,6 +729,10 @@ extern "C" uint32_t runtime_irq_log_copy_recent(RuntimeIrqLogEntry* out,
         out[i] = g_irq_log[(start + i) % kIrqLogSize];
     }
     return max;
+
+#else
+    return 0;
+#endif
 }
 
 // ── SWI log (MC-HP-002 milestone-PC sequence) ──────────────────────
@@ -634,6 +744,7 @@ extern "C" uint32_t runtime_irq_log_copy_recent(RuntimeIrqLogEntry* out,
 // main-loop iteration (the recomp's 1-frame-ahead slip ~f272) and the IntrWait
 // flag state that produced it. Armed by env GBARECOMP_SWI_LOG; CSV on exit.
 namespace {
+#if GBARECOMP_DEBUG_RINGS
 constexpr uint32_t kSwiLogSize = 1u << 17;
 struct SwiLogEntry { unsigned long long cycles; uint32_t imm; uint32_t ret;
                      uint32_t r0; uint32_t r1; uint32_t r2; uint32_t lr;
@@ -641,11 +752,14 @@ struct SwiLogEntry { unsigned long long cycles; uint32_t imm; uint32_t ret;
 SwiLogEntry* g_swi_log = nullptr;
 uint32_t     g_swi_log_write = 0;
 uint32_t     g_swi_log_count = 0;
+#endif
 }  // namespace
 
 extern "C" void runtime_swi_log_record(uint32_t imm, uint32_t ret, uint32_t r0,
                                        uint32_t r1, uint32_t r2, uint32_t lr,
                                        uint32_t iwflags) {
+#if GBARECOMP_DEBUG_RINGS
+
     static int armed = -1;
     if (armed < 0) armed = std::getenv("GBARECOMP_SWI_LOG") ? 1 : 0;
     if (!armed) return;
@@ -660,9 +774,15 @@ extern "C" void runtime_swi_log_record(uint32_t imm, uint32_t ret, uint32_t r0,
     e.iwflags = iwflags;
     g_swi_log_write = (g_swi_log_write + 1u) % kSwiLogSize;
     if (g_swi_log_count < kSwiLogSize) ++g_swi_log_count;
+
+#else
+
+#endif
 }
 
 extern "C" uint32_t runtime_swi_log_save_file(const char* path) {
+#if GBARECOMP_DEBUG_RINGS
+
     if (!path || !g_swi_log || g_swi_log_count == 0) return 0;
     std::FILE* f = std::fopen(path, "wb");
     if (!f) return 0;
@@ -675,6 +795,10 @@ extern "C" uint32_t runtime_swi_log_save_file(const char* path) {
     }
     std::fclose(f);
     return g_swi_log_count;
+
+#else
+    return 0;
+#endif
 }
 
 // ── Bus binding ────────────────────────────────────────────────────
@@ -931,15 +1055,52 @@ namespace {
 const RuntimeNativeRamTemplate* g_native_ram_templates = nullptr;
 const RuntimeNativeRamEntry* g_native_ram_entries = nullptr;
 uint32_t g_native_ram_template_count = 0, g_native_ram_entry_count = 0;
+bool g_native_ram_has_cart_templates = false;
+RuntimeNativeProgram g_original_ram_program{};
+// These are populated only during cold initialization and never expose a
+// mutable image view to the bus, cartridge patches, or copied guest RAM.
+struct NativeRamGuardStorage {
+    std::vector<std::vector<uint8_t>> spans;
+    std::vector<RuntimeNativeRamTemplate> bound;
+};
+NativeRamGuardStorage& native_ram_guard_storage() {
+    // Generated registration can run before this translation unit's dynamic
+    // initialization, so construct the cold storage on first use.
+    static NativeRamGuardStorage storage;
+    return storage;
+}
 struct NativeRamCache {
     uint32_t pc = 0, base = 0;
     const RuntimeNativeRamEntry* entry = nullptr;
 };
 NativeRamCache g_native_ram_cache[256];
 
+void reset_native_ram_binding(const RuntimeNativeProgram& ram) {
+    // Keep declarations active even without a bound image/read view. Null
+    // guard bytes mean untrusted, never permission to run a fixed RAM entry.
+    g_native_ram_templates = ram.ram_templates;
+    g_native_ram_template_count = ram.ram_template_count;
+    g_native_ram_entries = ram.ram_entries;
+    g_native_ram_entry_count = ram.ram_entry_count;
+    g_native_ram_has_cart_templates = false;
+    for (uint32_t i=0;ram.ram_templates && i<ram.ram_template_count;++i)
+        g_native_ram_has_cart_templates |= ram.ram_templates[i].cart_fn != nullptr;
+    auto& storage = native_ram_guard_storage();
+    storage.bound.clear();
+    std::vector<std::vector<uint8_t>>().swap(storage.spans);
+    for (auto& cached : g_native_ram_cache) cached = {};
+}
+
 bool guarded_code_address(uint32_t pc, bool thumb) {
-    return g_native_ram_template_count && g_runtime_ram_code_view &&
-        g_runtime_ram_code_view(pc,thumb ? 2u : 4u);
+    if (!g_native_ram_template_count) return false;
+    const auto region=pc>>24;
+    if (region==2 || region==3) return true;
+    if (g_runtime_ram_code_view)
+        return g_runtime_ram_code_view(pc,thumb ? 2u : 4u) != nullptr;
+    // A host without a live view must still distrust the declared Matrix
+    // aperture, while fixed code outside that banked window stays ordinary.
+    return g_native_ram_has_cart_templates && region>=8 && region<=13 &&
+        (pc&0x01FFFFFFu)<gba::GbaMatrixMemory::kApertureSize;
 }
 
 const RuntimeNativeRamEntry* lookup_native_ram(uint32_t pc, bool thumb,
@@ -950,9 +1111,9 @@ const RuntimeNativeRamEntry* lookup_native_ram(uint32_t pc, bool thumb,
         (pc & (thumb ? 1u : 3u)) || !g_runtime_ram_code_view ||
         !g_native_ram_entry_count) return nullptr;
     auto matches = [&](const RuntimeNativeRamEntry& e, uint32_t base) {
-        if (e.template_index >= g_native_ram_template_count) return false;
+        if (!g_native_ram_templates || e.template_index >= g_native_ram_template_count) return false;
         const auto& t = g_native_ram_templates[e.template_index];
-        if ((t.thumb != 0) != thumb || e.offset >= t.size ||
+        if (!t.bytes || (t.thumb != 0) != thumb || e.offset >= t.size ||
             (cartridge ? !t.cart_fn : !t.fn)) return false;
         const auto* bytes = g_runtime_ram_code_view(base, t.size);
         if (!bytes) return false;
@@ -1013,6 +1174,9 @@ const DispatchEntry* dispatch_resolve(uint32_t target_pc) {
     if (gbarecomp::runtime_dispatch_suspended()) return nullptr;
     // Strip THUMB bit; codegen handles the mode via cpsr_T already.
     uint32_t pc = target_pc & ~1u;
+    // Native BIOS services start once the firmware has handed off to the
+    // cartridge; the boot intro keeps running the firmware's own code.
+    if (!g_bios_cart_started && pc >= 0x08000000u && pc < 0x0E000000u) g_bios_cart_started = 1;
     if (runtime_trace_enabled())
         runtime_trace_event(RUNTIME_TRACE_DISPATCH, pc, target_pc, 0, 0);
 
@@ -1035,6 +1199,8 @@ const DispatchEntry* dispatch_resolve(uint32_t target_pc) {
         runtime_bridge_interpret(pc, thumb, 0u, 0u);
         return nullptr;
     }
+    if (g_runtime_mp2k_dispatch_hook && g_runtime_mp2k_dispatch_hook(pc, thumb ? 1 : 0))
+        return nullptr;
     uint32_t ram_base = 0;
     if (const auto* ram = lookup_native_ram(pc, thumb, &ram_base)) {
         const auto& t = g_native_ram_templates[ram->template_index];
@@ -1068,10 +1234,14 @@ const DispatchEntry* dispatch_resolve(uint32_t target_pc) {
         // No byte-verified body matched. A fixed mutable-code entry describes
         // the old bytes and must not silently execute after a code rewrite.
     } else if (pc < kBiosRegionEnd) {
+        if (g_bios_hle_dispatch_hook && g_bios_hle_dispatch_hook(pc, thumb ? 1 : 0)) {
+            ++g_gba_stage.firmware_hle;
+            return nullptr;
+        }
         entry = lookup_in(
             kBiosDispatchTable, kBiosDispatchTableLen, pc, thumb);
     } else {
-        entry = lookup_in(kDispatchTable, kDispatchTableLen, pc, thumb);
+        entry = lookup_in(cart_dispatch(), cart_dispatch_count(), pc, thumb);
     }
     if (entry) {
         g_runtime_resume_pc = entry->resume ? pc : 0u;
@@ -1167,18 +1337,106 @@ extern "C" int runtime_has_static_entry(uint32_t pc, int thumb) {
     if (guarded_code_address(a,thumb != 0)) return 0;
     const DispatchEntry* entry = (a < kBiosRegionEnd)
         ? lookup_in(kBiosDispatchTable, kBiosDispatchTableLen, a, thumb != 0)
-        : lookup_in(kDispatchTable, kDispatchTableLen, a, thumb != 0);
+        : lookup_in(cart_dispatch(), cart_dispatch_count(), a, thumb != 0);
     return entry != nullptr ? 1 : 0;
 }
 
 extern "C" void runtime_register_native_ram_templates(
     const RuntimeNativeRamTemplate* templates, uint32_t template_count,
     const RuntimeNativeRamEntry* entries, uint32_t entry_count) {
-    g_native_ram_templates = templates;
-    g_native_ram_template_count = template_count;
-    g_native_ram_entries = entries;
-    g_native_ram_entry_count = entry_count;
+    // Only the unprefixed original image auto-registers during static startup.
+    g_original_ram_program.ram_templates = templates;
+    g_original_ram_program.ram_template_count = template_count;
+    g_original_ram_program.ram_entries = entries;
+    g_original_ram_program.ram_entry_count = entry_count;
+    runtime_select_native_program(g_selected_native_program);
+}
+
+extern "C" void runtime_select_native_program(const RuntimeNativeProgram* program) {
+    // No guest can observe a partially selected cart/RAM profile: the runner
+    // calls this before it installs bus callbacks or starts execution.
+    g_selected_native_program = program;
+    const auto& ram = program ? *program : g_original_ram_program;
+    reset_native_ram_binding(ram);
+}
+
+extern "C" int runtime_bind_native_ram_image(const uint8_t* image, uint32_t size,
+                                             const char* verified_sha1) try {
+    const auto& ram = g_selected_native_program ? *g_selected_native_program : g_original_ram_program;
+    reset_native_ram_binding(ram);
+    if (!ram.ram_template_count) return 1;
+    if (!ram.ram_templates) return 0;
+    std::vector<std::vector<uint8_t>> spans(ram.ram_template_count);
+    std::vector<RuntimeNativeRamTemplate> bound(ram.ram_templates,
+                                               ram.ram_templates + ram.ram_template_count);
+    bool complete = true;
+    for (uint32_t i = 0; i < ram.ram_template_count; ++i) {
+        auto& t = bound[i];
+        if (t.bytes) {
+            if (t.source_offset || t.source_image_size || t.source_image_sha1 ||
+                t.initializer_words || t.initializer_word_count) {
+                t.bytes = nullptr;
+                complete = false;
+            }
+            continue;
+        }
+        if (!image || !verified_sha1 || !t.source_image_sha1 || !t.size ||
+            size != t.source_image_size || std::strcmp(verified_sha1, t.source_image_sha1) != 0 ||
+            t.source_offset > size || t.size > size - t.source_offset ||
+            (t.initializer_word_count && !t.initializer_words)) {
+            complete = false;
+            continue;
+        }
+        auto& bytes = spans[i];
+        bytes.assign(image + t.source_offset, image + t.source_offset + t.size);
+        bool valid = true;
+        for (uint32_t n=0;n<t.initializer_word_count;++n) {
+            const auto& patch=t.initializer_words[n];
+            if ((patch.offset&3u) || patch.offset>t.size || t.size-patch.offset<4u) {
+                valid=false;
+                break;
+            }
+            uint32_t word=0;
+            for (uint32_t b=0;b<4u;++b) word|=uint32_t(bytes[patch.offset+b])<<(8u*b);
+            if (word!=patch.expected) { valid=false; break; }
+            for (uint32_t b=0;b<4u;++b) bytes[patch.offset+b]=uint8_t(patch.replacement>>(8u*b));
+        }
+        if (valid) t.bytes=bytes.data();
+        else { std::vector<uint8_t>().swap(bytes); complete=false; }
+    }
+    auto& storage = native_ram_guard_storage();
+    storage.spans.swap(spans);
+    storage.bound.swap(bound);
+    g_native_ram_templates = storage.bound.data();
+    g_native_ram_template_count = ram.ram_template_count;
     for (auto& cached : g_native_ram_cache) cached = {};
+    uint64_t guarded_bytes=0, guarded_capacity=0;
+    uint32_t bound_count=0;
+    for (std::size_t i=0;i<storage.bound.size();++i) {
+        bound_count+=storage.bound[i].bytes!=nullptr;
+        guarded_bytes+=storage.spans[i].size();
+        guarded_capacity+=storage.spans[i].capacity();
+    }
+    std::fprintf(stderr,"[GBA-RAM-GUARDS] image_bytes=%u templates=%u bound=%u unbound=%u "
+        "private_copy_bytes=%llu private_capacity_bytes=%llu\n",size,
+        ram.ram_template_count,bound_count,ram.ram_template_count-bound_count,
+        static_cast<unsigned long long>(guarded_bytes),
+        static_cast<unsigned long long>(guarded_capacity));
+    return complete ? 1 : 0;
+} catch (const std::exception&) {
+    return 0;
+}
+
+extern "C" void runtime_register_native_mp2k_bindings(
+    const gba::Mp2kNativeBinding* bindings, uint32_t count) {
+    g_original_ram_program.mp2k_bindings = bindings;
+    g_original_ram_program.mp2k_binding_count = count;
+}
+
+extern "C" const gba::Mp2kNativeBinding* runtime_native_mp2k_bindings(uint32_t* count) {
+    const auto& program = g_selected_native_program ? *g_selected_native_program : g_original_ram_program;
+    if (count) *count = program.mp2k_binding_count;
+    return program.mp2k_bindings;
 }
 
 extern "C" int runtime_native_ram_instruction_matches(uint32_t pc,
@@ -1414,6 +1672,9 @@ extern "C" uint32_t runtime_mrs_spsr(void) {
 }
 
 extern "C" void runtime_msr_cpsr(uint32_t value, uint32_t mask) {
+    // A CPSR write can unmask a pending IRQ or change mode: block-timed code
+    // takes an instruction boundary next, as the exact emission would.
+    g_runtime_slow_path |= 1u;
     uint32_t bytewise = 0;
     if (mask & 1u) bytewise |= 0x000000FFu;
     if (mask & 2u) bytewise |= 0x0000FF00u;
@@ -1626,17 +1887,21 @@ bool swi_enter(uint32_t swi_imm) {
     // remains the correctness oracle; HLE is purely additive. The SWI number is
     // decoded the way the real BIOS reads it: THUMB from the low byte, ARM from
     // bits 23..16 (arm_decode stores the full 24-bit comment in swi_imm).
-    if (g_bios_hle_hook) {
+    // The firmware's own SWIs (the boot intro waiting on VBlank, for example)
+    // run the firmware: native services are for cartridge callers.
+    if (g_bios_hle_hook && g_bios_cart_started && return_address >= 0x00004000u) {
         bool thumb = (saved_cpsr & CPSR_T_BIT) != 0;
         uint32_t swi_num = thumb ? (swi_imm & 0xFFu) : ((swi_imm >> 16) & 0xFFu);
         // The hook ticks the service's cost; the SWI instruction itself
         // still took its 1S fetch (mGBA charges the same under HLE).
         if (g_bios_hle_hook(swi_num)) {
+            ++g_gba_stage.swi_hle;
             runtime_tick(1u + swi_fetch);
             return false;
         }
     }
 
+    ++g_gba_stage.swi_lle;
     // Switch to SVC mode. SPSR_svc gets the pre-SWI CPSR. LR_svc gets
     // the return address. R8..R12 don't change unless leaving FIQ.
     uint32_t new_cpsr =
@@ -1902,6 +2167,8 @@ void runtime_capture_arm_context(RuntimeArmContext& out) {
     out.force_interp = g_runtime_force_interp_hook;
     out.entry_hook = g_runtime_fn_entry_hook;
     out.bios_hook = g_bios_hle_hook;
+    out.bios_dispatch_hook = g_bios_hle_dispatch_hook;
+    out.bios_cart_started = g_bios_cart_started;
 }
 void runtime_restore_arm_context(const RuntimeArmContext& in) {
     if (in.swi_returns.size() > kSwiLedgerCap)
@@ -1929,6 +2196,8 @@ void runtime_restore_arm_context(const RuntimeArmContext& in) {
     g_runtime_force_interp_step_active = 0;
     g_runtime_fn_entry_hook = in.entry_hook;
     g_bios_hle_hook = in.bios_hook;
+    g_bios_hle_dispatch_hook = in.bios_dispatch_hook;
+    g_bios_cart_started = in.bios_cart_started;
 }
 void runtime_set_resumable_context(RuntimeArmContext* context) {
     g_resumable_context = context;

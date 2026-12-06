@@ -135,7 +135,7 @@ public:
     void set_scanline_phase(uint32_t scanline, uint32_t dot,
                             uint32_t cycle_in_dot);
 
-    // Save-state serialization (all internal timing + latched frame).
+    // Save-state serialization (device timing; LLE also carries its frame).
     // No live pointers to skip. See debug/snapshot.h.
     void serialize(gbarecomp::debug::SnapshotWriter& w) const;
     void deserialize(gbarecomp::debug::SnapshotReader& r);
@@ -223,14 +223,12 @@ public:
                            const uint8_t* pal);
     void mark_framebuffer_latched();
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-    // Materialize captured hardware rows on a portable CPU, without consulting
-    // later memory, providers or device time. Used on demand/fallback.
-    static std::vector<uint8_t> render_native_draw_frame(const GbaNativeDrawFrame&);
+    // Hardware capture does not need a renderer. Pixel observers require a
+    // bound GPU readback provider and report an error if it cannot render.
     using NativePixelReader = std::function<bool(
         const std::shared_ptr<const GbaNativeDrawFrame>&, std::vector<uint8_t>&)>;
     void set_native_draw_enabled(bool enabled, NativePixelReader reader = {});
     std::shared_ptr<const GbaNativeDrawFrame> native_draw_frame() const { return native_latched_; }
-    void materialize_native_pixels() const;
     void invalidate_native_draw();
     uint64_t native_draw_rows() const { return native_draw_rows_; }
     uint64_t native_draw_frames() const { return native_draw_frames_; }
@@ -282,15 +280,16 @@ private:
     uint32_t extra_top_    = 0;
     uint32_t extra_bottom_ = 0;
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-    bool native_draw_enabled_ = false;
+    bool native_draw_enabled_ = true;
+    GbaDrawMemory native_local_memory_;
     GbaNativeDrawBuilder native_builder_;
-    std::shared_ptr<const GbaNativeDrawFrame> native_latched_, native_work_base_;
+    std::shared_ptr<const GbaNativeDrawFrame> native_latched_;
     NativePixelReader native_pixel_reader_;
-    mutable bool native_latched_materialized_ = true, native_work_dirty_ = false;
+    mutable bool native_latched_materialized_ = true;
     uint64_t native_draw_rows_ = 0, native_draw_frames_ = 0;
     mutable uint64_t native_pixel_reads_ = 0;
+    std::vector<uint8_t> read_native_pixels(const std::shared_ptr<const GbaNativeDrawFrame>&) const;
     void materialize_native_latch() const;
-    void materialize_native_work() const;
 #endif
 };
 
@@ -331,6 +330,17 @@ extern "C" unsigned g_ws_bg_xy_provider_layers;
 // Native 240-wide rendering (including internal upscaling) ignores this hook.
 extern "C" int (*g_ws_window_x_provider)(int native_relative_x, int y,
                                          int* out_window_x);
+
+// Additional native OBJ-window stencil mapping, active only alongside an
+// installed g_ws_window_x_provider in expanded horizontal output. Without
+// that authoritative rectangular provider this hook is ignored. It does
+// not change WIN0/WIN1, their margin policy, or object texture coordinates.
+// Return 0 to keep
+// the physical native-relative X, or 1 to index the stencil at *out_window_x.
+// Default-null preserves the existing physical-stencil window-provider
+// contract. Native 240-wide rendering ignores this hook too.
+extern "C" int (*g_ws_obj_window_x_provider)(int native_relative_x, int y,
+                                             int* out_window_x);
 
 // A game can publish read-only BG samplers whose results depend only on the
 // row's immutable inputs. This allows candidate ordering/occlusion to omit
@@ -401,6 +411,14 @@ extern "C" int (*g_ws_obj_attr_y_provider)(int oam_index,
 // providers above run first and may re-place known-safe sprites. Default 0
 // keeps the established expanded-viewport OBJ test.
 extern "C" int g_ws_obj_native_clip;
+
+// Optional display-only continuation of a cyclic native scanline. Return 240
+// for a world OBJ whose visible native texels should repeat into wide margins,
+// or zero for ordinary placement (for example screen-space HUD objects).
+// Other periods are rejected. Native columns, OAM and the canonical renderer
+// are never modified; native wrap copies contribute only their visible part.
+extern "C" int (*g_ws_obj_x_period_provider)(int oam_index,
+    std::uint16_t attr0, std::uint16_t attr1, std::uint16_t attr2);
 
 // Read-only, game-authored OBJ coverage for expanded margins. RGB555 bit 15
 // marks a transparent pixel. Priority uses the hardware 0..3 BG/OBJ order.

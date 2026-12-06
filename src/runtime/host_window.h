@@ -46,6 +46,10 @@ public:
     // backend. When false, open() always fails.
     static bool is_available();
 
+    // Report a fatal graphics failure visibly before the caller exits.
+    // Existing hidden/capture runs log the same error without a modal dialog.
+    static void report_graphics_error(const char* reason);
+
     // Open a window. `scale` is the integer scale factor applied to
     // the logical surface, whose size is `base_w` x `base_h` (240x160 for the
     // faithful view, wider when view-area expansion is active). Returns false on
@@ -55,16 +59,17 @@ public:
     // GBARECOMP_SCREEN env var, when set, overrides it.
     // `linear_filter` selects ordinary linear scaling. `sharp_filter` uses a
     // GPU integer prescale followed by a small fractional linear pass and
-    // takes precedence when both are requested.
+    // takes precedence when both are requested. `audio_rate` is the preferred
+    // host-device rate; guest PCM is always converted from its tagged source rate.
     bool open(int scale = 3, int base_w = 240, int base_h = 160,
               const char* title = "gbarecomp", const char* screen = nullptr,
               bool linear_filter = false, bool sharp_filter = false,
               bool resize_driven_view = false,
-              int audio_freq = 0,
-              bool freely_resizable_window = false);
+              bool freely_resizable_window = false, int audio_rate = 65536);
     void close();
     void set_title(const char* title);
     bool is_open() const { return open_; }
+    void set_direct_audio(bool enabled) { direct_audio_ = enabled; }
 
     // Resize the logical streaming surface without changing the host window.
     // Used only by the explicit resize-driven view policy; fixed-width callers
@@ -133,6 +138,7 @@ public:
                          bool emulate_touch);
     // Loads/persists the player's pad choice in <dir>/config.ini [Touch].
     void set_touch_config_dir(const char* dir);
+    bool touch_controls_available() const;
     bool touch_pad_visible() const;
     void set_touch_pad_visible(bool visible);
     // Logical view margins inside the surface (for touch/overlay mapping).
@@ -145,6 +151,8 @@ public:
     // Portrait presentations may anchor the image to the top edge so host
     // chrome below it gets the remaining space (per-present game request).
     void set_presentation_anchor_top(bool anchor_top);
+    // Per-scene framing requested by game consumers; platform black bars stay black.
+    void set_scene_presentation(bool anchor_top, bool black_bars);
     // Orientation policy for rotating platforms: 0 landscape, 1 portrait,
     // 2 any. Must be set BEFORE open(); ignored on desktop.
     void set_orientation_policy(int policy) { orientation_policy_ = policy; }
@@ -173,8 +181,8 @@ public:
     // The enhanced texture is uploaded and presented directly, without a
     // native-resolution intermediate render target.
     void present(const uint8_t* rgb888, unsigned width, unsigned height);
-    // Optional resident presentation of immutable HD jobs. False leaves the
-    // same job available for portable CPU rendering, including readback.
+    // Resident GPU presentation of immutable jobs. Native graphics require
+    // availability and successful presentation/readback; failure is fatal.
     void prefer_gpu_hd(bool enabled) { prefer_gpu_hd_ = enabled; }
     bool hd_jobs_available();
     bool present_hd(const gba::GbaHighResolutionFrame::DrawFrame& frame);
@@ -269,6 +277,7 @@ private:
     bool open_ = false;
     void* impl_ = nullptr;  // backend-specific opaque
     int orientation_policy_ = 0;
+    bool direct_audio_ = false;
     bool prefer_gpu_hd_ = false;
 };
 

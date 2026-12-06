@@ -245,7 +245,7 @@ void drain_touches(Backend& b,const Geometry& g) {
 HostWindow::HostWindow()=default;
 HostWindow::~HostWindow(){close();}
 bool HostWindow::is_available(){return true;}
-bool HostWindow::open(int scale,int w,int h,const char*,const char* screen,bool linear,bool sharp,bool resize,bool) {
+bool HostWindow::open(int scale,int w,int h,const char*,const char* screen,bool linear,bool sharp,bool resize,bool,int) {
     close();
     if(!dimensions(w,h)) return false;
     auto b=std::make_unique<Backend>(); b->width=w; b->height=h; b->scale=std::clamp(scale,1,8); b->resize=resize;
@@ -477,6 +477,7 @@ void HostWindow::configure_touch(bool policy,std::uint32_t claims,int pad_defaul
 // The page persists the pad choice per game in localStorage (the browser
 // analogue of <dir>/config.ini [Touch]); MEMFS paths do not survive a reload.
 void HostWindow::set_touch_config_dir(const char*) {}
+bool HostWindow::touch_controls_available() const { return impl_ && backend(impl_)->shared.control.touchControls.load()!=0; }
 bool HostWindow::touch_pad_visible() const { return impl_ && backend(impl_)->shared.control.padVisible.load()!=0; }
 void HostWindow::set_touch_pad_visible(bool visible) {
     if(!impl_)return;
@@ -491,6 +492,7 @@ void HostWindow::set_view_margins(std::uint32_t l,std::uint32_t r,std::uint32_t 
 void HostWindow::set_host_overlay(void (*overlay)(HostOverlay*)) { if(impl_) backend(impl_)->host_overlay=overlay; }
 float HostWindow::px_per_mm() const { return impl_ ? geometry(*backend(impl_)).px_per_mm : 96.0f/25.4f; }
 void HostWindow::set_presentation_anchor_top(bool anchor_top) { if(impl_) backend(impl_)->shared.control.anchorTop=anchor_top?1:0; }
+void HostWindow::set_scene_presentation(bool anchor_top, bool) { set_presentation_anchor_top(anchor_top); }
 bool HostWindow::wait_for_foreground() {
     if(!impl_)return false;
     auto& b=*backend(impl_); auto& c=b.shared.control;

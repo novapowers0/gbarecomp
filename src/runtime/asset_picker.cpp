@@ -1,6 +1,7 @@
 // asset_picker.cpp — see asset_picker.h.
 
 #include "asset_picker.h"
+#include "rom_input.h"
 
 #include <cctype>
 #include <cstdio>
@@ -133,7 +134,21 @@ AssetResult load_and_validate(const std::string& path,
     AssetResult r;
     r.path = path;
     std::string err;
-    r.bytes = read_file(path, &err);
+    // Check declared asset size before reading/allocating the file body.
+    if (spec.expected_size) {
+        std::error_code ec;
+        const auto size = fs::file_size(fs::u8path(path), ec);
+        if (ec || size != spec.expected_size) {
+            r.error = std::string(spec.display_name) + " size mismatch or unavailable file: " + path;
+            return r;
+        }
+    }
+    if (spec.allow_rom_archives) {
+        if (!read_rom_input(path, spec.expected_sha1, &r.bytes, &err)) {
+            r.error = err;
+            return r;
+        }
+    } else r.bytes = read_file(path, &err);
     if (!err.empty() || r.bytes.empty()) {
         r.error = err.empty() ? ("read failed: " + path) : err;
         return r;
@@ -220,6 +235,7 @@ AssetResult resolve_asset(const std::string& argv_path,
                 if (spec.persist_cache) write_cache(cache, argv_path);
                 return r;
             }
+            if (!spec.allow_dialog) return r;
             // Wrong size or unreadable. Don't bother the user with a
             // dialog if there isn't one available (non-Windows); they
             // need the diagnostic. On Windows, fall through to dialog.
@@ -241,6 +257,8 @@ AssetResult resolve_asset(const std::string& argv_path,
             }
         }
     }
+
+    if (!spec.allow_dialog) return {};
 
 #if defined(_WIN32) && !defined(GBARECOMP_TEST_NO_ASSET_DIALOGS)
     while (true) {

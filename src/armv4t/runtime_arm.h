@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+// Host audit only: actual compiled guest instructions, including condition-
+// failed fetches. Never part of canonical guest/save/netplay state. Native
+// replacements do not invent guest instruction equivalents.
+extern uint64_t g_runtime_compiled_guest_instructions;
+// False when any executable cart/BIOS corpus lacks producer accounting data.
+bool runtime_compiled_guest_instruction_accounting_available(void);
+
 // ── CPU state ──────────────────────────────────────────────────────
 // Generated code reads/writes the register file via this global.
 // The CPSR is packed:
@@ -248,6 +255,10 @@ extern GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_tail_arg;
 // The byte view is observational: no bus read, open-bus update or cycle charge.
 typedef const uint8_t* (*RuntimeRamCodeView)(uint32_t address, uint32_t size);
 extern RuntimeRamCodeView g_runtime_ram_code_view;
+// Shared SDK service interception precedes generic byte-verified RAM bodies.
+// A declined service continues through compiled guest coverage unchanged.
+typedef int (*RuntimeMp2kDispatchHook)(uint32_t pc, int thumb);
+extern RuntimeMp2kDispatchHook g_runtime_mp2k_dispatch_hook;
 // A runtime owner may publish stable ordinary-RAM backing under its exact
 // observational callback. A generated activation borrows these pointers, but
 // checks the current binding and live instruction bytes on every use. Custom
@@ -258,13 +269,21 @@ typedef struct RuntimeNativeRamCodeSource {
     const uint8_t* iwram;
 } RuntimeNativeRamCodeSource;
 extern RuntimeNativeRamCodeSource g_runtime_native_ram_code_source;
+typedef struct RuntimeNativeRamInitializerWord {
+    uint32_t offset, expected, replacement;
+} RuntimeNativeRamInitializerWord;
 typedef struct RuntimeNativeRamTemplate {
-    const uint8_t* bytes;
+    const uint8_t* bytes; // authored guard, or null until a generated source is bound
     uint32_t size;
     uint8_t thumb;
     void (*fn)(void);
     void (*cart_fn)(void); // optional body with live cartridge fetch/prefetch
     const uint8_t* masks;  // null means every byte must match exactly
+    uint32_t source_offset;
+    uint32_t source_image_size;
+    const char* source_image_sha1;
+    const RuntimeNativeRamInitializerWord* initializer_words;
+    uint32_t initializer_word_count;
 } RuntimeNativeRamTemplate;
 typedef struct RuntimeNativeRamEntry {
     uint64_t key;  // (guarded opcode bits << 1) | thumb, sorted ascending
@@ -274,6 +293,13 @@ typedef struct RuntimeNativeRamEntry {
 void runtime_register_native_ram_templates(
     const RuntimeNativeRamTemplate* templates, uint32_t template_count,
     const RuntimeNativeRamEntry* entries, uint32_t entry_count);
+// Cold initialization only. The caller hashes the verified input image; this
+// copies only guarded spans into private storage, applies proven initializer
+// words, and binds their immutable pointers. Unbound templates remain guarded
+// and miss to the counted per-function fallback; failure never grants trust.
+// Native program selection/reset releases the prior spans and bindings.
+int runtime_bind_native_ram_image(const uint8_t* image, uint32_t size,
+                                  const char* verified_sha1);
 extern GBARECOMP_TAIL_ARG_TLS uint32_t g_runtime_native_ram_base;
 int runtime_native_ram_instruction_matches(uint32_t pc, uint32_t opcode,
                                            uint32_t size);
@@ -308,7 +334,8 @@ void runtime_swi_tail(void);                     // runtime_swi(g_runtime_tail_a
 // per guest instruction instead of dispatching generated code — interpreting the
 // main thread while reusing runtime_tick / runtime_swi for the device/IRQ/BIOS
 // path (so both co-sim backends share everything but instruction execution). Set
-// from GBARECOMP_FORCE_INTERP at startup. See COSIM_ORACLE.md §1.
+// by the named GBARECOMP_EXECUTION_PROFILE=lle build at startup. Player builds
+// do not read a force-interpreter environment switch. See COSIM_ORACLE.md §1.
 extern int g_force_interp;
 void runtime_force_interp_step(void);
 
@@ -362,8 +389,8 @@ extern unsigned long long g_runtime_call_return_evictions;
 // Structured execution trace. The RUNTIME_TRACE_* kind macros
 // and RuntimeTraceEntry are defined in runtime_arm_types.h. This records
 // diagnostic state only; it never routes execution or substitutes for
-// missing codegen. It is disabled by default for normal gameplay; set
-// GBARECOMP_RUNTIME_TRACE=1 or one of the trace/watchpoint env vars to arm it.
+// missing codegen. GBARECOMP_DEBUG_RINGS enables it for development builds and
+// compiles capture out of player release builds; environment values do not arm it.
 extern unsigned g_runtime_trace_enabled;
 static inline int runtime_trace_enabled(void) {
     return g_runtime_trace_enabled != 0u;
@@ -478,6 +505,27 @@ uint32_t runtime_trace_copy_recent(RuntimeTraceEntry* out,
 void runtime_tick(uint32_t cycles);
 bool runtime_should_yield(void);
 
+// ── Block CPU timing (default generated cartridge code) ────────────────
+// Block-timed generated code charges a block's cycles and runs the yield
+// check once per block (runtime_block_boundary). Between leaders each
+// instruction tests g_runtime_slow_path and takes the boundary only when it
+// is nonzero: bit 0 is a one-shot request (a device-register store, a CPSR
+// write), bit 1 stays set while something needs instruction granularity (a
+// force-interpreter hook, the instruction fingerprint trace, a debugger PC
+// break, multi-machine session stepping). Returns true when the caller must
+// return to the dispatcher, exactly like runtime_should_yield().
+extern uint32_t g_runtime_slow_path;
+bool runtime_block_boundary(uint32_t pending_cycles);
+
+// Batched audit emission replaces its existing safe-point calls with these
+// adapters. On a throw they refund only the caller's unexecuted suffix; normal
+// execution makes no counter write here. int keeps the overlay C ABI exact.
+int runtime_instruction_run_should_yield(uint64_t* counter, uint32_t remaining);
+int runtime_instruction_run_block_boundary(uint32_t pending_cycles,
+                                           uint64_t* counter, uint32_t remaining);
+void runtime_instruction_run_tick(uint32_t cycles, uint64_t* counter,
+                                  uint32_t remaining_after);
+
 // ── Stage 2 idle-loop elision ──────────────────────────────────────
 // Emitted by codegen at the back-edge of a statically-eligible quiescent
 // loop (CodegenCtx::idle_backedge_pcs), called once per completed iteration
@@ -548,6 +596,9 @@ void runtime_irq(uint32_t return_address);
 // remains the verification oracle; HLE never becomes the oracle. This is the
 // PRINCIPLES.md "verified-enhancement HLE" carve-out: opt-in, reverts to LLE.
 extern int (*g_bios_hle_hook)(uint32_t swi_num);
+// A selected host BIOS provider may service an ARM dispatch inside firmware.
+// Returning nonzero transfers or returns the guest with no generated BIOS lookup.
+extern int (*g_bios_hle_dispatch_hook)(uint32_t pc, int thumb);
 
 // ── PSR transfer ───────────────────────────────────────────────────
 // MRS/MSR helpers. Routing through the runtime lets us validate mode

@@ -1,3 +1,5 @@
+#include <recomp_diagnostics/owner_mailbox.hpp>
+#include <recomp_persistence/atomic_file.h>
 // runtime.cpp - shared BIOS+ROM runner for generated game binaries.
 //
 // This translation unit is itself interpreter-free: it initializes the
@@ -20,6 +22,7 @@
 // step_once() becomes a real `runtime_dispatch` driver.
 
 #include "runtime.h"
+#include "player_config.h"
 #include "suspend_guard.h"
 #include "multiplayer_launch.h"
 #include "view_config.h"
@@ -32,21 +35,30 @@
 #include "gba_rom_header.h"
 #include "host_platform.h"
 #include "host_window.h"
+#include "host_capture.h"
 #include "color_lut.h"
 #include "touch_input.h"
 #include "runtime_arm.h"
+#include "mp2k_runtime.h"
+#include "execution_coverage.h"
 #include "runtime_bus_bridge.h"
 #include "mobile_platform.h"
 #include "save_config.h"
 #include "self_heal.h"
+#include "../armv4t/runtime_stats.h"
+#include "../armv4t/runtime_native_region.h"
 #include "overlay_loader.h"
 #include "../gba/mod_audio.h"
 #include "codebreaker.h"
 #if defined(GBARECOMP_ENABLE_MODS)
 #include "mod_runtime.h"
+#include "codebreaker_memory.h"
+#include <recomp_mod.h>
 #endif
 #include "../gba/sha1.h"
+#include "mod_rom_data.h"
 #include "diagnostic_replay.h"
+#include "mod_diagnostics.h"
 #include "replay_writer.h"
 #include "snapshot.h"
 #include "file_replace.h"
@@ -59,6 +71,7 @@
 #include "ws_sidecar.h"
 #if defined(GBARECOMP_RUNTIME_UI)
 #include "recomp_runtime_ui.h"
+#include "touch_controls_ui.h"
 #endif
 
 #include <algorithm>
@@ -73,6 +86,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -113,6 +127,9 @@ void runtime_set_vblank_input_hook(std::function<void()>);
 #define GBARECOMP_DEFAULT_DEBUG_PORT 0
 #endif
 
+// Defined in runtime_arm.cpp: 0 while the firmware boot intro runs.
+extern "C" uint32_t g_bios_cart_started;
+
 namespace {
 // Host light level for the solar sensor, read once per ADC conversion.
 // 0 = darkest, 255 = full sun; gba_solar.h owns the inversion to the
@@ -149,6 +166,7 @@ struct Args {
     std::string config = GBARECOMP_DEFAULT_GAME_CONFIG;
     std::string game_short_name;
     std::string bios;
+    bool bios_from_cli = false;
     std::string bios_sha1 = gba::GbaBios::kExpectedSha1;
     // SHA-1 is the gate (40 hex chars, way stronger than a 32-bit
     // CRC). CRC32 is left at 0 = "no check" — the asset picker will
@@ -200,9 +218,7 @@ struct Args {
     // --fullscreen=<0|1|2> selects explicitly.
     int fullscreen = 0;
     int  volume = 100;            // --volume 0..100: pushed-sample gain
-    // --audio-freq <hz>: host audio device rate. 0 = engine default (65536).
-    // The GBA mixer still runs at its native rate; the RAB resamples to this.
-    int  audio_freq = 0;
+    int audio_rate = 65536;       // Preferred host rate; source PCM retains its true rate.
     bool linear_filter = false;   // --linear-filter 1: linear texture scaling
     bool integer_scale = false;
     bool scanlines = false;
@@ -215,16 +231,14 @@ struct Args {
     // [audio] shadow = true|false — arm the MP2K verified-enhancement shadow
     // mixer (default off). GBARECOMP_AUDIO_SHADOW overrides at launch.
     bool audio_shadow = false;
-    // [bios] hle = true|false — service SWIs via High-Level Emulation instead
-    // of the recompiled real BIOS (LLE). Default false = LLE (the oracle);
-    // unimplemented SWIs fall back to LLE even when true. --bios-hle /
-    // --no-bios-hle and GBARECOMP_BIOS_HLE override at launch. See bios_hle.h.
-    bool bios_hle = false;
-    // [bios] hle_keep_intro = true|false — when HLE is on, KEEP the real
-    // recompiled BIOS boot intro (only HLE the SWIs) instead of skipping it.
-    // Default false: HLE mode also boot-skips (synthesizes the post-boot state
-    // and jumps to the cart). --bios-hle-keep-intro / GBARECOMP_BIOS_HLE_KEEP_INTRO
-    // override. Ignored when HLE is off (LLE always plays the real intro).
+    // BIOS services: the build selection GBARECOMP_BIOS_IMPLEMENTATION (HLE by
+    // default, LLE as the named selection). Not a runtime option; see bios_hle.h.
+    bool bios_hle = gba::bios_hle_build_default();
+    // Legacy intro inputs. [bios] hle / --bios-hle / GBARECOMP_BIOS_HLE no longer
+    // select the BIOS implementation; when skip_intro is unset they keep their
+    // historical meaning for the boot intro only: hle=true skips it unless
+    // hle_keep_intro is set. -1 = not given.
+    int legacy_intro_hle = -1;
     bool bios_hle_keep_intro = false;
     // [bios] skip_intro = true|false — skip the BIOS boot logo/chime
     // INDEPENDENTLY of the SWI backend. bios_hle_boot_skip() only synthesizes
@@ -256,6 +270,7 @@ struct Args {
     // injection, game extensions and savestates queued to the frame boundary,
     // while the window keeps running normally (device/emulator validation).
     int tcp_observe_port = 0;
+    bool start_paused = false;
 };
 
 #if defined(GBARECOMP_RUNTIME_UI)
@@ -346,6 +361,8 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VOLUME) == 0) *out = c->window->volume();
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0) *out = c->state_slot;
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0) *out = c->window->fps_readout();
+    else if (std::strcmp(item->key, kTouchControlsUiKey) == 0)
+        return touch_controls_ui_get(c->window, out);
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_AUDIO_ENHANCED) == 0 && c->audio)
         *out = c->audio->shadow_enabled();
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_ASSIST_ENABLED) == 0)
@@ -407,6 +424,8 @@ int runtime_ui_set(void* opaque, const RecompRuntimeUiItem* item, int value) {
         c->state_slot = std::clamp(value, 1, c->state_slot_count);
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0)
         c->window->set_fps_readout(value != 0);
+    else if (std::strcmp(item->key, kTouchControlsUiKey) == 0)
+        return touch_controls_ui_set(c->window, value);
     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_AUDIO_ENHANCED) == 0 && c->audio) {
         runtime_mmio_catch_up();
         c->audio->set_shadow_enabled(value != 0);
@@ -663,14 +682,15 @@ std::uint32_t parse_hex_u32(const std::string& s) {
 
 std::string resolve_config_path(const std::filesystem::path& base,
                                 const std::string& value) {
-    std::filesystem::path p(value);
+    auto p = std::filesystem::u8path(value);
     if (p.is_relative()) p = base / p;
-    return p.lexically_normal().string();
+    const auto utf8 = p.lexically_normal().u8string();
+    return std::string(utf8.begin(), utf8.end());
 }
 
 bool read_file(const std::string& path, std::vector<uint8_t>* out,
                std::string* err) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!f) {
         if (err) *err = "could not open " + path;
         return false;
@@ -857,17 +877,8 @@ bool write_file(const std::string& path, const std::vector<uint8_t>& bytes,
         }
     }
 
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        if (err) *err = "could not open save file for write " + path;
-        return false;
-    }
-    if (!bytes.empty()) {
-        f.write(reinterpret_cast<const char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-    }
-    if (!f) {
-        if (err) *err = "could not write save file " + path;
+    if (!recomp_atomic_file_store(path.c_str(), bytes.data(), bytes.size())) {
+        if (err) *err = "could not publish save file " + path;
         return false;
     }
     return true;
@@ -981,7 +992,7 @@ bool apply_toml_file(const std::filesystem::path& path, Args* args,
         } else if (section == "audio" && key == "shadow") {
             args->audio_shadow = (val == "true" || val == "1");
         } else if (section == "bios" && key == "hle") {
-            args->bios_hle = (val == "true" || val == "1");
+            args->legacy_intro_hle = (val == "true" || val == "1") ? 1 : 0;
         } else if (section == "bios" && key == "hle_keep_intro") {
             args->bios_hle_keep_intro = (val == "true" || val == "1");
         } else if (section == "bios" && key == "skip_intro") {
@@ -1004,8 +1015,11 @@ constexpr std::string_view kCliValueFlags[] = {
     "--view-width",  "--widescreen",    "--save",          "--save-path",
     "--gyro-sensitivity", "--sharp-filter", "--linear-filter", "--affine-filter",
     "--internal-resolution", "--screen", "--integer-scale", "--scanlines",
-    "--scanline-strength", "--volume", "--audio-freq",     "--audio-shadow",
+    "--scanline-strength", "--volume", "--audio-rate",
     "--replay-diagnostic", "--state-dir",
+    "--capture-out", "--capture-size",  "--capture-from",  "--capture-to",
+    "--capture-every", "--capture-format", "--capture-wav", "--input-script",
+    "--exit-at-frame",
 };
 
 bool cli_flag_takes_value(std::string_view flag) {
@@ -1087,6 +1101,18 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             return argv[++i];
         };
 
+        {   // --capture-*, --input-script, --exit-at-frame (host_capture.h):
+            // unattended presented-frame capture in a never-shown window.
+            const int before = i;
+            if (gbarecomp::capture::parse_arg(argc, argv, &i)) {
+                args->window = true;
+                args->window_set = true;
+                args->uncapped = true;
+                args->quiet = true;
+                continue;
+            }
+            if (i != before) return false;
+        }
         if (s == "--config") {
             if (!need_value("--config")) return false;
             continue;
@@ -1095,6 +1121,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             const char* v = need_value("--bios");
             if (!v) return false;
             args->bios = v;
+            args->bios_from_cli = true;
             continue;
         }
         if (s == "--rom") {
@@ -1218,6 +1245,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             args->view_density = true;
             continue;
         }
+        if (s == "--start-paused") { args->start_paused = true; continue; }
         if (s == "--tcp-observe") {
             const char* v = need_value("--tcp-observe");
             if (!v) return false;
@@ -1276,6 +1304,15 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             if (v < 0) v = 0;
             if (v > 2) v = 2;
             args->fullscreen = v;
+            continue;
+        }
+        if (s == "--audio-rate") {
+            const char* value = need_value("--audio-rate");
+            if (!value) return false;
+            if (!parse_int(value, &args->audio_rate) || args->audio_rate < 8000 || args->audio_rate > 96000) {
+                if (err) *err = "invalid --audio-rate value (expected 8000..96000 Hz)";
+                return false;
+            }
             continue;
         }
         if (s == "--volume") {
@@ -1378,12 +1415,12 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
             args->quiet = true;
             continue;
         }
-        if (s == "--bios-hle") {
-            args->bios_hle = true;
-            continue;
-        }
-        if (s == "--no-bios-hle") {
-            args->bios_hle = false;
+        if (s == "--bios-hle" || s == "--no-bios-hle") {
+            // Legacy intro input only; the BIOS implementation is the build selection.
+            args->legacy_intro_hle = s == "--bios-hle" ? 1 : 0;
+            std::fprintf(stderr, "[gbarecomp:runtime] %s no longer selects BIOS services "
+                "(build selection GBARECOMP_BIOS_IMPLEMENTATION=%s); it only sets the intro default\n",
+                s.c_str(), gba::bios_hle_build_default() ? "HLE" : "LLE");
             continue;
         }
         if (s == "--bios-hle-keep-intro") {
@@ -1571,7 +1608,42 @@ extern "C" unsigned g_ws_extra_left  = 0;
 extern "C" unsigned g_ws_extra_right = 0;
 extern "C" unsigned g_ws_view_width  = 240;
 
+bool resolve_native_save_override(int argc, char** argv, const RunOptions& opts,
+                                  std::string* path, std::string* error) {
+    if (!path) return false;
+    Args args;
+    if (opts.builtin_game_name && *opts.builtin_game_name)
+        args.game_short_name = opts.builtin_game_name;
+    find_config_arg(argc, argv, &args);
+    if (!load_config(&args, error)) {
+        std::error_code ec;
+        if (std::filesystem::exists(args.config, ec)) return false;
+    }
+    if (!parse_cli(argc, argv, &args, error)) return false;
+    *path = args.save_path;
+    if (path->empty() && opts.launcher_save_path && *opts.launcher_save_path)
+        *path = opts.launcher_save_path;
+    return true;
+}
+
+bool has_recompiled_bios() {
+#if defined(GBARECOMP_HAVE_BIOS_RECOMP)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool requires_bios_image(const RunOptions* options) {
+    return !gba::bios_hle_build_default() || !options || !options->bios_free_supported;
+}
+
 int run_game(int argc, char** argv, const RunOptions& opts) {
+    std::fprintf(stderr, "[GBA-PATH-AUDIT] phase=startup build=%s execution=%s debug_rings=%d fallback=linked stop_on_miss=%d\n",
+        GBARECOMP_BUILD_PROFILE, GBARECOMP_EXECUTION_PROFILE, GBARECOMP_DEBUG_RINGS, GBARECOMP_QA_STOP);
+    const auto player_dir = player_config_directory(
+        opts, argc > 0 && argv ? argv[0] : nullptr);
+    runtime_select_native_program(nullptr);
     // Game runners install this before entering run_game(). Clear it on every
     // return path so a later game launched in the same process cannot call a
     // stale game-specific copied-code dispatcher.
@@ -1579,8 +1651,15 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         ~RamDispatchHookReset() {
             g_runtime_ram_dispatch_hook = nullptr;
             g_runtime_force_interp_hook = nullptr;
+            g_runtime_mp2k_dispatch_hook = nullptr;
+            runtime_select_native_program(nullptr);
         }
     } ram_dispatch_hook_reset;
+#if defined(GBARECOMP_MP2K_SELECTION_HLE)
+    g_runtime_mp2k_dispatch_hook = mp2k_native_dispatch;
+#else
+    g_runtime_mp2k_dispatch_hook = nullptr;
+#endif
 
     // run_game is normally process-terminal, but tests and launchers may invoke
     // it more than once. Game-owned enhancement hooks never leak into a later
@@ -1591,6 +1670,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     gba::g_ws_obj_x_provider = nullptr;
     gba::g_ws_obj_attr_x_provider = nullptr;
     gba::g_ws_obj_native_clip = 0;
+    gba::g_ws_obj_x_period_provider = nullptr;
+    gba::g_ws_obj_window_x_provider = nullptr;
     gba::g_ws_obj_margin_provider = nullptr;
     gba::g_ws_margin_backdrop_provider = nullptr;
     gba::g_ws_bg_x_provider = nullptr;
@@ -1644,6 +1725,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         std::fprintf(stderr, "[gbarecomp:runtime] %s\n", err.c_str());
         return 1;
     }
+    if (args.save_path.empty() && opts.launcher_save_path && *opts.launcher_save_path)
+        args.save_path = opts.launcher_save_path;
     const float gyro_sensitivity_calibration =
         std::isfinite(opts.gyro_sensitivity_calibration) &&
                 opts.gyro_sensitivity_calibration > 0.0f
@@ -1686,7 +1769,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                                          : std::filesystem::path(".");
         if (!mod_runtime_initialize(executable_dir / "mods",
                                     opts.mod_game_id, args.rom_sha1_accept,
-                                    &err)) {
+                                    &err, player_dir / "mods")) {
             std::fprintf(stderr,
                          "[gbarecomp:runtime] mods unavailable: %s\n",
                          err.c_str());
@@ -1699,38 +1782,45 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // Keep each validated byte snapshot through machine construction. Reopening
     // the path would repeat I/O and hashing, and could load different bytes.
     gba::GbaBios bios;
+    const bool require_bios_image = requires_bios_image(&opts) || netplay;
     std::vector<uint8_t> resolved_rom_bytes;
     std::string resolved_rom_sha1;
 
-    // Resolve BIOS via the picker chain (argv path -> sidecar cache ->
-    // Win32 file dialog). Released binaries don't ship a default path
-    // that exists, so the picker is what makes a fresh install work
-    // without a CLI argument. CRC32 + SHA-1 mismatch is a soft warning
-    // so the user can boot with an uncatalogued region/revision; wrong
-    // size is a hard fail (see asset_picker.cpp).
+    // Netplay, LLE and titles with uncovered native firmware services need an
+    // image. Linked code alone does not provide the firmware's runtime data.
+    // On a standalone native build, prefer the player's configured image
+    // when available. An explicit empty path selects the native mode.
     {
         AssetSpec spec;
         spec.display_name   = "GBA BIOS";
         spec.dialog_filter  = "GBA BIOS (*.bin;*.BIN)\0*.bin;*.BIN\0"
                               "All Files (*.*)\0*.*\0";
         spec.dialog_title   = "Select your GBA BIOS dump (gba_bios.bin)";
-        spec.cache_filename = "bios.cfg";
+        const auto cache_path = player_config_file(
+            player_dir, opts.launcher_bios_cache_filename, "bios.cfg").string();
+        spec.cache_filename = cache_path.c_str();
         spec.expected_size  = gba::GbaBios::kSize;
         spec.expected_sha1  = args.bios_sha1.empty()
                                 ? gba::GbaBios::kExpectedSha1
                                 : args.bios_sha1.c_str();
         spec.expected_crc32 = args.bios_crc32;
-        auto r = resolve_asset(args.bios, spec, argv[0]);
-        if (!r.ok) {
+        spec.allow_dialog   = require_bios_image;
+        AssetResult r;
+        if (require_bios_image || !args.bios_from_cli) {
+            r = resolve_asset(args.bios, spec, argv[0]);
+        } else if (!args.bios.empty()) {
+            r = validate_asset_path(args.bios, spec);
+        }
+        if (!r.ok && (require_bios_image || !r.error.empty())) {
             std::fprintf(stderr,
                          "[gbarecomp:runtime] BIOS resolution failed: %s\n",
                          r.error.c_str());
             return 1;
         }
         args.bios = r.path;
-        // Preserve the picker policy for noncanonical BIOS dumps: load the
-        // exact validated snapshot without imposing another hash gate.
-        if (!bios.load_from_bytes(r.bytes.data(), r.bytes.size(), std::string{}, &err)) {
+        // Preserve the picker policy for noncanonical BIOS dumps. A native
+        // session with no dump has no image to load or pass to the overlay loader.
+        if (r.ok && !bios.load_from_bytes(r.bytes.data(), r.bytes.size(), std::string{}, &err)) {
             std::fprintf(stderr, "[gbarecomp:runtime] %s\n", err.c_str());
             return 1;
         }
@@ -1758,7 +1848,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         spec.dialog_filter  = "GBA ROM (*.gba;*.GBA)\0*.gba;*.GBA\0"
                               "All Files (*.*)\0*.*\0";
         spec.dialog_title   = "Select the game ROM (.gba)";
-        spec.cache_filename = "rom.cfg";
+        const auto cache_path = player_config_file(
+            player_dir, opts.launcher_rom_cache_filename, "rom.cfg").string();
+        spec.cache_filename = cache_path.c_str();
         spec.expected_size  = 0;  // GBA ROMs vary in size; SHA-1 covers it
         spec.expected_sha1  = args.rom_sha1.empty()
                                 ? args.rom_sha1_accept[0].c_str()
@@ -1766,6 +1858,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         spec.expected_sha1_alts  = rom_sha1_alts_c.empty()
                                 ? nullptr : rom_sha1_alts_c.data();
         spec.num_expected_sha1_alts = args.rom_sha1_accept.size();
+        spec.allow_rom_archives = opts.enable_rom_archives;
         spec.expected_crc32 = args.rom_crc32;
         spec.expected_crc32_alts  = args.rom_crc32_accept.empty()
                                 ? nullptr : args.rom_crc32_accept.data();
@@ -1821,6 +1914,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         return 1;
     }
 
+    if (opts.mod_native_program_count && opts.builtin_rom_sha1 &&
+        rom_sha1 != lower_ascii(opts.builtin_rom_sha1)) {
+        std::fprintf(stderr,
+            "[gbarecomp:runtime] compiled mod profiles require the original cartridge; "
+            "select the exact patch in Mods instead of overriding its ROM identity\n");
+        return 1;
+    }
     gba::RomHeader header = gba::parse_rom(rom.data(), rom.size());
     if (!header.ok) {
         std::fprintf(stderr, "[gbarecomp:runtime] invalid ROM header: %s\n",
@@ -1828,7 +1928,24 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         return 1;
     }
 
+    const auto bind_native_guard_source = [](const std::vector<uint8_t>& source) {
+        // Hash the actual verified input at cold load, then retain an owned
+        // immutable guard spans outside every writable cartridge/RAM view.
+        const auto identity = gba::sha1(source.data(), source.size()).hex();
+        if (runtime_bind_native_ram_image(source.data(), static_cast<uint32_t>(source.size()),
+                                          identity.c_str())) return true;
+        std::fprintf(stderr, "[gbarecomp:runtime] some compiled RAM guards are unbound; guarded functions use the counted fallback\n");
+        return false;
+    };
+    // Netplay returns below, so its immutable original baseline is bound here
+    // too. Ordinary data/code mods later keep this original comparison source.
+    bind_native_guard_source(rom);
+
     if (netplay) {
+        // Netplay leaves before the single-machine bring-up/reset below.
+        // Audit totals are host diagnostics, never rollback state.
+        self_heal_reset();
+        g_runtime_compiled_guest_instructions = 0;
         try {
             if (!opts.netplay->run || !opts.builtin_rom_sha1 ||
                 rom_sha1!=lower_ascii(opts.builtin_rom_sha1) ||
@@ -1839,7 +1956,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             boot.rom_path=args.rom; boot.bios_path=args.bios;
             boot.title=opts.builtin_game_name ? opts.builtin_game_name : "GBA";
             boot.screen=args.screen; boot.scale=args.scale; boot.fullscreen=args.fullscreen;
-            boot.volume=args.volume; boot.linear_filter=args.linear_filter;
+            boot.volume=args.volume; boot.audio_rate=args.audio_rate; boot.linear_filter=args.linear_filter;
             boot.sharp_filter=args.sharp_filter; boot.show_fps=opts.show_fps_by_default;
             boot.affine_filter=args.affine_filter;
             boot.internal_resolution=args.internal_resolution;
@@ -1852,7 +1969,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 throw std::runtime_error(err);
             boot.local_save=args.save_path;
             if (boot.local_save.empty()) { boot.local_save=args.rom; boot.local_save.replace_extension(".sav"); }
-            boot.config_directory=std::filesystem::absolute(argv[0]).parent_path();
+            boot.config_directory = player_dir;
             return opts.netplay->run(*opts.netplay,boot);
         } catch (const std::exception& e) {
             std::fprintf(stderr,"[gbarecomp:netplay] %s\n",e.what());
@@ -1861,8 +1978,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     }
 
     if (!args.quiet) {
-        std::printf("bios_loaded sha1=%s size=%zu\n",
-                    bios.sha1_hex().c_str(), gba::GbaBios::kSize);
+        if (bios.loaded()) {
+            std::printf("bios_loaded sha1=%s size=%zu\n",
+                        bios.sha1_hex().c_str(), gba::GbaBios::kSize);
+        }
         std::printf("rom_loaded sha1=%s size=%zu title=\"%s\" code=%s "
                     "entry=0x%08x save=%s signature=%s\n",
                     rom_sha1.c_str(), rom.size(), header.game_title.c_str(),
@@ -1871,7 +1990,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     header.save_signature.c_str());
     }
 
+    const ModNativeProgramProfile* selected_native_program = nullptr;
+    std::string cartridge_plan_fingerprint;
 #if defined(GBARECOMP_ENABLE_MODS)
+    CartridgeModState::Identity original_image_sha256{};
+    if (!rmod_sha256_bytes(rom.data(), rom.size(), original_image_sha256.data())) {
+        std::fprintf(stderr, "[gbarecomp:mods] cannot identify original image\n");
+        return 1;
+    }
     if (mods_ready) {
         if (!mod_runtime_commit(args.rom, &err)) {
             std::fprintf(stderr,
@@ -1880,6 +2006,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             return 1;
         }
         mod_runtime_activate_plugins();
+        if (opts.prepare_mod_rom_data) {
+            const std::string source_sha1 = rom_sha1;
+            if (!mod_rom_data_internal::prepare(opts, rom, &rom_sha1, &err,
+                                                &selected_native_program,
+                                                &cartridge_plan_fingerprint)) {
+                std::fprintf(stderr,
+                    "[gbarecomp:mods] ROM data preparation failed: %s\n",
+                    err.c_str());
+                return 1;
+            }
+            if (rom_sha1 != source_sha1) {
+                std::fprintf(stderr,
+                    "[gbarecomp:mods] prepared ROM data sha1=%s\n",
+                    rom_sha1.c_str());
+            }
+            if (!cartridge_plan_fingerprint.empty())
+                std::fprintf(stderr, "[gbarecomp:mods] cartridge plan=%s source=%s\n",
+                    cartridge_plan_fingerprint.c_str(), source_sha1.c_str());
+        }
         if (!args.internal_resolution_set && gba_mod_internal_resolution() > 0)
             args.internal_resolution = gba_mod_internal_resolution();
         // Retain catalog defaults unless the title exposes and the player
@@ -1888,14 +2033,26 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             args.resize_view = gba_mod_adaptive_view_enabled() != 0;
     }
 #endif
+    if (selected_native_program) {
+        runtime_select_native_program(selected_native_program->program);
+        // This image passed the exact prepared-native-program catalog check.
+        // Freeze it before publishing any subsequent writable mod plans.
+        bind_native_guard_source(rom);
+        if (args.save_path.empty()) {
+            auto path = std::filesystem::u8path(args.rom);
+            path.replace_extension(std::string(".") + selected_native_program->save_namespace + ".sav");
+            const auto utf8 = path.u8string();
+            args.save_path.assign(utf8.begin(), utf8.end());
+        }
+        std::fprintf(stderr, "[gbarecomp:mods] compiled native program=%s save=%s\n",
+            rom_sha1.c_str(), args.save_path.c_str());
+    }
     // Declarative mod cheats ([[cheat]] records of enabled features). They
-    // mutate guest RAM, so they run only in a single-player session whose
-    // catalog committed them: netplay never loads the catalog (and returned
-    // above in any case), and a diagnostic replay must reproduce the recorded
-    // session, which capture never records with cheats active.
+    // run in an offline session whose catalog committed them. Playback loads
+    // the recorded catalog state and must execute the same programs at the
+    // same frame boundary. Netplay never loads the catalog and returned above.
 #if defined(GBARECOMP_ENABLE_MODS)
     const bool mod_cheats_active = mods_ready && !netplay &&
-        args.replay_diagnostic.empty() &&
         mod_runtime_committed_cheat_count() > 0;
 #else
     const bool mod_cheats_active = false;
@@ -1911,7 +2068,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         return 1;
     }
     ppu.set_internal_resolution(args.internal_resolution, opts.high_resolution_affine_provider);
-    bus.set_bios(&bios);
+    if (bios.loaded()) bus.set_bios(&bios);
+    else bus.enable_native_bios();
     bus.request_audio_shadow(args.audio_shadow);  // [audio].shadow default; env can override
 
     // Optional cheat presets (CodeBreaker Advance): parsed once here, then the
@@ -1941,28 +2099,30 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         }
     };
 
-    // BIOS backend select: LLE (recompiled BIOS, the default + oracle) vs HLE
-    // (SWIs serviced in-runtime, unimplemented ones falling back to LLE).
-    // Config default from [bios].hle / --bios-hle; GBARECOMP_BIOS_HLE overrides
-    // (0 disables the legacy catalog, any other value enables it). A separately
-    // build-selected native math family remains fixed. Installs the SWI hook.
-    // The boot-skip decision (below, after reset_recomp_cpu) reads args.bios_hle
-    // + args.bios_hle_keep_intro, so resolve the env overrides into args here.
-    if (const char* e = std::getenv("GBARECOMP_BIOS_HLE"))
-        args.bios_hle = (e[0] && e[0] != '0');
+    // BIOS services follow the build selection GBARECOMP_BIOS_IMPLEMENTATION:
+    // HLE (default) installs the native SWI catalog and firmware IRQ/wait
+    // services; LLE runs the recompiled real BIOS for every service and says so.
+    // The boot-skip decision (below, after reset_recomp_cpu) reads the legacy
+    // intro inputs, so resolve their environment overrides here.
+    if (const char* e = std::getenv("GBARECOMP_BIOS_HLE")) {
+        args.legacy_intro_hle = (e[0] && e[0] != '0') ? 1 : 0;
+        std::fprintf(stderr, "[gbarecomp:runtime] GBARECOMP_BIOS_HLE no longer selects BIOS services "
+            "(build selection GBARECOMP_BIOS_IMPLEMENTATION=%s); it only sets the intro default\n",
+            gba::bios_hle_build_default() ? "HLE" : "LLE");
+    }
     if (const char* e = std::getenv("GBARECOMP_BIOS_HLE_KEEP_INTRO"))
         args.bios_hle_keep_intro = (e[0] && e[0] != '0');
     if (const char* e = std::getenv("GBARECOMP_BIOS_SKIP_INTRO"))
         args.bios_skip_intro = (e[0] && e[0] != '0') ? 1 : 0;
 #if !defined(GBARECOMP_HAVE_BIOS_RECOMP)
     if (!args.bios_hle) {
-        args.bios_hle = true;
-        if (!args.quiet) {
-            std::fprintf(stderr,
-                "[gbarecomp:runtime] recompiled BIOS is not linked; "
-                "using BIOS HLE boot instead\n");
-        }
+        std::fprintf(stderr,
+            "[gbarecomp:runtime] the BIOS LLE build selection requires the recompiled BIOS, "
+            "which this build does not link\n");
+        return 1;
     }
+    // Without BIOS code the intro cannot run; the HLE boot handoff is used.
+    if (args.legacy_intro_hle < 0) args.legacy_intro_hle = 1;
     if (args.bios_hle_keep_intro) {
         args.bios_hle_keep_intro = false;
         if (!args.quiet) {
@@ -1972,18 +2132,30 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         }
     }
 #endif
-    gba::bios_hle_set_mode(args.bios_hle ? gba::BiosHleMode::On
-                                         : gba::BiosHleMode::Off);
+    if (bus.native_bios() && (args.bios_skip_intro == 0 || args.bios_hle_keep_intro)) {
+        std::fprintf(stderr, "[gbarecomp:runtime] The GBA BIOS intro requires a firmware image and linked BIOS code.\n");
+        return 1;
+    }
+    const auto bios_mode = bus.native_bios() ? gba::BiosHleMode::Native :
+        (args.bios_hle ? gba::BiosHleMode::On : gba::BiosHleMode::Off);
+    gba::bios_hle_set_mode(bios_mode);
+    gba::bios_hle_set_interrupts_enabled(args.bios_hle);
     if (!args.quiet)
         std::printf("bios_backend=%s\n",
                     gba::bios_hle_mode_name(gba::bios_hle_mode()));
-    if (!args.quiet)
-        std::printf("bios_math_backend=%s\n", gba::bios_native_math_enabled()
-            ? "HLE (Div/DivArm/ArcTan2)" : "LLE");
-#if defined(GBARECOMP_SCANLINE_HLE)
-    std::printf("scanline_backend=HLE (tile-span native-color composition)\n");
+    if (!args.bios_hle)
+        std::fprintf(stderr, "[gbarecomp:runtime] BIOS LLE build selection "
+            "(GBARECOMP_BIOS_IMPLEMENTATION=LLE): the recompiled real BIOS services every SWI and IRQ\n");
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+#if defined(__ANDROID__)
+    std::printf("picture_backend=native-gpu-experimental\n");
 #else
-    std::printf("scanline_backend=LLE (per-pixel composition)\n");
+    std::printf("picture_backend=native-gpu-required\n");
+#endif
+#elif defined(GBARECOMP_ANDROID_LEGACY_RENDERER)
+    std::printf("picture_backend=android-legacy-software-scanlines\n");
+#else
+    std::printf("picture_backend=LLE scanline compositor\n");
 #endif
 #if defined(GBARECOMP_NATIVE_MEMORY)
     std::printf("memory_backend=HLE (native ordinary RAM)\n");
@@ -2003,23 +2175,21 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // dispatching generated code (device/IRQ/BIOS/clock path unchanged). This is
     // the interp side of the recomp-vs-interp first-divergence oracle; the recomp
     // side is the same binary with the flag unset. See COSIM_ORACLE.md §1.
-    g_force_interp = 0;
-    if (const char* fi = std::getenv("GBARECOMP_FORCE_INTERP"))
-        g_force_interp = (fi[0] && fi[0] != '0') ? 1 : 0;
+    g_force_interp = std::strcmp(GBARECOMP_EXECUTION_PROFILE, "lle") == 0 ? 1 : 0;
     std::fprintf(stderr, "cpu_backend=%s\n",
-                 g_force_interp ? "interpreter (GBARECOMP_FORCE_INTERP)"
+                 g_force_interp ? "interpreter (LLE build)"
                                 : "static-recompiled");
-    const char* strict_env = std::getenv("GBARECOMP_STRICT_STATIC");
-    const bool strict_requested =
-        strict_env && strict_env[0] != '\0' && strict_env[0] != '0';
+    const bool strict_requested = GBARECOMP_QA_STOP != 0;
     if (g_force_interp && strict_requested) {
         std::fprintf(stderr,
                      "force_interp=REJECTED strict static mode requires the "
                      "generated native backend\n");
         return 1;
     }
-#if defined(GBARECOMP_SCANLINE_HLE)
-    std::printf("scanline_backend=HLE (tile-span native-color composition)\n");
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    std::printf("scanline_backend=native-owned-frame (GPU required)\n");
+#elif defined(GBARECOMP_SCANLINE_HLE)
+    std::printf("scanline_backend=tile-span compositor (selection HLE; exact pixels)\n");
 #else
     std::printf("scanline_backend=LLE (per-pixel composition)\n");
 #endif
@@ -2059,6 +2229,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     if (const char* e = std::getenv("GBARECOMP_TCP_OBSERVE")) {
         const int port = std::atoi(e);
         if (port > 0 && port <= 65535) args.tcp_observe_port = port;
+    }
+    if (!GBARECOMP_DEBUG_RINGS && (args.tcp_port > 0 || args.tcp_observe_port > 0)) {
+        std::fprintf(stderr, "[gbarecomp:runtime] Debug TCP requires a development build.\n");
+        return 1;
     }
     if (const char* e = std::getenv("GBARECOMP_VIEW_ZOOM")) {
         const float z = static_cast<float>(std::atof(e));
@@ -2154,11 +2328,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 requested_width = 240;
         }
 #endif
+        const auto view_ceiling = resize_view_enabled
+            ? opts.max_resize_view_width : opts.max_view_width;
         ViewGeometry geometry = resolve_view_geometry(
-            requested_width, opts.max_view_width, ws_wip_enabled,
+            requested_width, view_ceiling, ws_wip_enabled,
             gba::GbaPpu::kMaxRenderWidth);
         if (geometry.width == 240 && requested_width != 240 &&
-            !ws_wip_enabled && opts.max_view_width <= 240 && !args.quiet) {
+            !ws_wip_enabled && view_ceiling <= 240 && !args.quiet) {
             std::fprintf(stderr,
                 "[gbarecomp:runtime] extended view requested at %dx160, "
                 "but this game has not opted in; rendering faithful 240x160\n",
@@ -2216,6 +2392,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                               (se && se[0] && se[0] != '0'));
     }
     bus.set_rom(rom.data(), rom.size());
+    bus.gyro().configure(opts.cartridge_gyro);
     // The MP2K audio shadow re-reads the driver's channels once per tick, at
     // the mixer's entry (SoundMainRAM), which guest code reaches through
     // dispatch. Observing only; nothing is installed when the ROM has no MP2K.
@@ -2467,6 +2644,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     runtime_init(&bus);
     reset_recomp_cpu();
     self_heal_reset();  // fresh coverage tally for this machine bring-up
+    g_runtime_compiled_guest_instructions = 0;
+    struct CoverageReport {
+        const gba::GbaBus& bus;
+        ~CoverageReport() {
+            report_execution_coverage(bus.mp2k_native_audit(), std::uncaught_exceptions() == 0);
+        }
+    } coverage{bus};
 
     // Skip the BIOS intro. On a fresh boot (never when resuming a savestate),
     // synthesize the post-boot handoff state and jump to the cart entry instead
@@ -2478,11 +2662,14 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // directly, so a game can drop the boot logo/chime for launch convenience
     // while keeping pure LLE SWI servicing. Unset (-1) reproduces the original
     // coupling exactly, so existing configs are untouched.
-    const bool skip_default = args.bios_hle && !args.bios_hle_keep_intro;
+    const bool skip_default = args.legacy_intro_hle == 1 && !args.bios_hle_keep_intro;
     const bool skip_requested = args.bios_skip_intro < 0
                                     ? skip_default
                                     : (args.bios_skip_intro != 0);
-    const bool boot_skip = skip_requested && args.load_state.empty();
+    const bool boot_skip = (bus.native_bios() || skip_requested) && args.load_state.empty();
+    // Native BIOS services wait for the firmware's cartridge handoff when the
+    // intro plays (the intro keeps running the firmware's own services).
+    g_bios_cart_started = (boot_skip || !args.load_state.empty()) ? 1u : 0u;
     if (boot_skip) {
         gba::bios_hle_boot_skip(0x08000000u);
         // Match mGBA's skipBios PPU phase, which GBAVideoReset() pins to
@@ -2528,7 +2715,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // GBARECOMP_SELFHEAL_RECOMPILE; no-op + a clear banner when off). The cache
     // is keyed by the cart SHA-1 so a different ROM gets a fresh DLL set; the
     // BIOS snapshot is the immutable code image for BIOS-region heals.
-    gbarecomp::overlay_loader_init("recomp_cache", rom_sha1, &bios);
+    gbarecomp::overlay_loader_init("recomp_cache", rom_sha1, bus.bios());
 
     // Widescreen Step B tilemap-provenance probe (debug-only; no-op unless
     // GBARECOMP_WS_PROBE_DRAWMETATILE is set). Installs the function-entry hook
@@ -2560,10 +2747,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     uint64_t swi_entries = 0;
     int frames_presented = 0;
     bool host_quit = false;
+    bool mod_cheat_failed = false;
     // Pause hotkey (config.ini [KeyMap] Pause, default Shift+P): while set,
     // the run loop stops stepping the guest but keeps pumping input and
     // re-presenting the last frame.
-    bool host_paused = false;
+    bool host_paused = args.start_paused;
+    // Windowed debugger control uses the normal host pause loop, keeping SDL
+    // events, rendering and queued snapshots responsive while the guest stops.
 
     auto pump_idle = [&](uint32_t max_cycles) -> uint32_t {
         uint32_t chunk = ppu.cycles_until_next_event();
@@ -2623,6 +2813,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     };
 
     auto step_once = [&]() -> bool {
+        if (mod_cheat_failed) return false;
         last_step_cycles = 0;
         // Game-thread-only: fold any worker-finished native overlays into the
         // dispatch table so the next runtime_dispatch can use them. Cheap when
@@ -2655,7 +2846,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         }
         ++taken;
         sync_frame_counter();
-        return true;
+        return !mod_cheat_failed;
     };
     // Advance until the PPU reaches the next VBlank-start (scanline
     // 159->160), NOT the scanline wrap (227->0). The interpreter oracle
@@ -2967,8 +3158,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         std::fprintf(stderr, "[gbarecomp:runtime] cheats=ENABLED count=%zu "
                              "(validation only)\n", cheats.size());
     }
-    // Mod cheats go through the bus like the game's own stores; the parser
-    // already confined every address to EWRAM/IWRAM.
+    // Ordinary memory uses the bus. Cartridge programs stage all image/RAM
+    // effects together, then publish through the guarded mod transaction.
     codebreaker::Memory mod_cheat_memory;
     mod_cheat_memory.ctx = &bus;
     mod_cheat_memory.read16 = [](void* c, uint32_t a) {
@@ -2982,6 +3173,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     };
     std::atomic<uint64_t> mod_cheat_frames{0};
 #if defined(GBARECOMP_ENABLE_MODS)
+    codebreaker::FrameMemory mod_frame_memory;
+    auto mod_programs = mod_runtime_committed_cheat_programs();
+    const bool cartridge_cheats = mod_cheats_active && std::any_of(
+        mod_programs.begin(), mod_programs.end(), [](const auto& p) {
+            return codebreaker::FrameMemory::uses_cartridge(p.program);
+        });
+    if (cartridge_cheats && !mod_frame_memory.initialize(std::move(mod_programs),
+            mod_cheat_memory, rom, runtime_native_image_dependencies(),
+            opts.mod_game_id, original_image_sha256, &err)) {
+        std::fprintf(stderr, "[gbarecomp:mods] cannot bind cheat memory: %s\n", err.c_str());
+        gbarecomp::overlay_loader_shutdown(); runtime_shutdown(); return 1;
+    }
+    if (!mod_frame_memory.bind_snapshots(&err)) {
+        std::fprintf(stderr, "[gbarecomp:mods] cannot bind cheat save/load: %s\n", err.c_str());
+        gbarecomp::overlay_loader_shutdown(); runtime_shutdown(); return 1;
+    }
+    if (cartridge_cheats)
+        std::fprintf(stderr, "[gbarecomp:mods] guarded cheat plan=%s\n",
+                     mod_frame_memory.plan_fingerprint().c_str());
     if (mod_cheats_active) {
         std::string names;
         for (const std::string& name : mod_runtime_committed_cheat_names())
@@ -2994,7 +3204,22 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         runtime_set_frame_start_hook([&]() {
 #if defined(GBARECOMP_ENABLE_MODS)
             if (mod_cheats_active) {
-                mod_runtime_run_cheats(mod_cheat_memory);
+                if (cartridge_cheats) {
+                    std::string e;
+                    bool ok = false;
+                    try { ok = mod_frame_memory.run(&e); }
+                    catch (const std::exception& failure) { e = failure.what(); }
+                    catch (...) { e = "Unexpected mod memory failure"; }
+                    if (!ok) {
+                        std::fprintf(stderr, "[gbarecomp:mods] cheat transaction stopped: %s\n", e.c_str());
+                        mod_cheat_failed = true; host_quit = true;
+                        runtime_request_mod_stop(); return;
+                    }
+                    if (mod_frame_memory.changed()) runtime_notify_mod_memory_changed();
+                } else {
+                    mod_runtime_run_cheats(mod_cheat_memory);
+                    runtime_notify_mod_memory_changed();
+                }
                 mod_cheat_frames.fetch_add(1, std::memory_order_relaxed);
             }
 #endif
@@ -3406,28 +3631,18 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         emit_exit_diagnostics();
         gbarecomp::overlay_loader_shutdown();
         runtime_shutdown();
-        return (ok && save_ok) ? 0 : 1;
+        return (ok && save_ok && !mod_cheat_failed) ? 0 : 1;
     }
 
     HostWindow win;
+    win.set_direct_audio(opts.direct_audio);
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-    const char* native_draw_setting=std::getenv("GBARECOMP_NATIVE_DRAW");
-    const bool native_draw_requested=!native_draw_setting || native_draw_setting[0]!='0';
-    bool native_draw_active=false,native_draw_failed=false;
+    bool native_gpu_failed = false;
+    std::uint64_t native_gpu_presented = 0, native_bootstrap_presented = 0, native_gpu_readbacks = 0;
     auto sync_native_draw = [&]() {
-        const bool wanted=native_draw_requested && !native_draw_failed &&
-            args.internal_resolution==1 && !ppu.view_expanded() && win.hd_jobs_available();
-        if(wanted==native_draw_active)return;
-        if(wanted) {
-            if(!bus.enable_draw_memory())return;
-            ppu.set_native_draw_enabled(true,[&](const auto& frame,auto& rgb) {
-                return win.readback_native(frame,rgb);
-            });
-        } else {
-            ppu.set_native_draw_enabled(false);
-            bus.disable_draw_memory();
-        }
-        native_draw_active=wanted;
+        // Ownership is independent of the host GPU, view dimensions or mode.
+        // Default PPU capture also serves TCP, headless and linked instances.
+        bus.enable_draw_memory();
     };
 #endif
     // Single battery-flush entry point for the windowed/headless session. On the
@@ -3441,6 +3656,18 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 #endif
         return r != SaveFlush::Failed;
     };
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    auto native_graphics_error = [&](const char* reason) {
+        native_gpu_failed = true;
+        host_quit = true; // Pixel-command handlers may report the exception.
+        // This fatal path bypasses normal exit. Use the same dirty-only,
+        // preserving battery-save writer and host notification before unwind.
+        (void)flush_save_notify();
+        HostWindow::report_graphics_error(reason);
+        std::fprintf(stderr, "[GBA-PATH-AUDIT] picture_backend=native-gpu-required picture_gpu_failure=%s\n", reason);
+        return std::runtime_error(std::string("Native GPU graphics are required: ") + reason);
+    };
+#endif
     std::vector<uint8_t> live_fb;
     // MC-WS-002 capture: per-present dump of the exact composed bytes handed to
     // SDL (`live_fb`). Gated by GBARECOMP_FRAMEDUMP_DIR; START = first guest
@@ -3464,39 +3691,53 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         const int v = std::atoi(e);
         if (v > 0) framedump_every = v;
     }
-    // ── HP-002 frame-phase ring ─────────────────────────────────────────
-    // Opt-in per-presented-frame breakdown of where wall time went
-    // between consecutive presents: guest execution, view-sync + render/
-    // latched-copy, SDL present, audio push (mutex shared with the SDL
-    // callback), input pump, pacer wait, plus the game-thread overlay-
-    // compile delta. Query instrument for the measured ~230 ms quasi-
-    // periodic >25 ms present gaps (ISSUES.md HP-002): for any late frame
-    // the dominant column names the culprit phase. GBARECOMP_FRAME_PHASE=
-    // <path> enables recording and dumps the ring as CSV when the runner exits.
+    // ── Always-on frame stage ring (HLE-HEADROOM A3) ───────────────────
+    // Per presented frame: guest execution (generated code plus its
+    // per-instruction runtime calls and BIOS code), device materialization
+    // (timers, audio synthesis, PPU events, DMA) and scanline composition from
+    // the bus bridge's stage clock, diagnostic replay capture, view-sync +
+    // render/latched copy, SDL present, audio push, input pump, pacer wait and
+    // the game-thread overlay-compile delta, plus unit counters. Always
+    // recorded (a few clock reads per frame); the exit report summarizes the
+    // ring and GBARECOMP_FRAME_PHASE=<path> writes it as CSV at exit.
     struct FramePhaseSample {
         uint64_t frame = 0;
-        uint32_t guest_us = 0;    // guest resumed -> present block entered
+        uint32_t guest_us = 0;    // guest resumed -> boundary, minus devices/scanlines
+        uint32_t devices_us = 0;  // device materialization excluding scanlines
+        uint32_t scanline_us = 0; // scanline composition
+        uint32_t diag_us = 0;     // diagnostic replay frame_end + frame_begin
         uint32_t render_us = 0;   // view sync + latched copy / fresh render
         uint32_t present_us = 0;  // win.present (+ framedump in loop path)
         uint32_t audio_us = 0;
-        uint32_t pump_us = 0;
+        uint32_t pump_us = 0;     // input pump, pause service, input replay
         uint32_t pacer_us = 0;
         uint32_t compile_us = 0;  // overlay game-thread compile this frame
+        uint32_t ticks = 0, bus = 0, swi_lle = 0, swi_hle = 0, firmware_hle = 0,
+                 dma_unit = 0, dma_bulk = 0, interp = 0, scanlines = 0, device_runs = 0;
+        uint32_t total_us() const {
+            return guest_us + devices_us + scanline_us + diag_us + render_us +
+                   present_us + audio_us + pump_us + pacer_us;
+        }
     };
     struct FramePhaseRing {
         enum : int { kSize = 16384 };  // local class: no static data members
-        std::vector<FramePhaseSample> ring;
+        std::vector<FramePhaseSample> ring = std::vector<FramePhaseSample>(GBARECOMP_DEBUG_RINGS ? kSize : 0);
         uint64_t total = 0;
         uint64_t prev_exit_ns = 0;
         unsigned long long prev_compile_ns = 0;
+        GbaStageCounters prev{};
+        uint64_t prev_interp = 0;
+        uint64_t diag_begin_ns = 0;  // accumulated by the boundary's frame_begin
         std::string dump_path;
+        // Totals over every recorded frame (the ring keeps the tail).
+        double sum_us[11] = {};
+        double sum_units[10] = {};
         FramePhaseRing() {
-            const char* p = std::getenv("GBARECOMP_FRAME_PHASE");
-            if (!p || !*p) return;
-            dump_path = p;
-            ring.resize(kSize);
+            if (GBARECOMP_DEBUG_RINGS) {
+                if (const char* p = std::getenv("GBARECOMP_FRAME_PHASE"); p && *p) dump_path = p;
+            }
         }
-        bool active() const { return !dump_path.empty(); }
+        bool active() const { return GBARECOMP_DEBUG_RINGS != 0; }
         static uint64_t now_ns() {
             return static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3506,38 +3747,113 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         static uint32_t us(uint64_t a, uint64_t b) {
             return b > a ? static_cast<uint32_t>((b - a) / 1000ull) : 0u;
         }
-        void record(uint64_t frame, uint64_t t0, uint64_t t1, uint64_t t2,
+        static uint32_t d32(uint64_t now, uint64_t before) {
+            return static_cast<uint32_t>(now - before);
+        }
+        // tp: before diag.frame_end(); t0..t5: the established boundary marks.
+        void record(uint64_t frame, uint64_t tp, uint64_t t0, uint64_t t1, uint64_t t2,
                     uint64_t t3, uint64_t t4, uint64_t t5) {
-            if (!active()) return;
             FramePhaseSample s;
             s.frame = frame;
-            s.guest_us = prev_exit_ns ? us(prev_exit_ns, t0) : 0;
+            const GbaStageCounters now = g_gba_stage;
+            const double per_ns = gba_stage_clock_per_ns();
+            const auto clock_us = [per_ns](uint64_t c) {
+                return static_cast<uint32_t>(static_cast<double>(c) / per_ns / 1000.0);
+            };
+            const uint32_t scan = clock_us(now.scanline_clock - prev.scanline_clock);
+            const uint32_t dev = clock_us(now.device_clock - prev.device_clock);
+            const uint32_t between = prev_exit_ns ? us(prev_exit_ns, tp) : 0;
+            s.scanline_us = prev_exit_ns ? scan : 0;
+            s.devices_us = prev_exit_ns ? (dev > scan ? dev - scan : 0) : 0;
+            const uint32_t device_total = s.scanline_us + s.devices_us;
+            s.guest_us = between > device_total ? between - device_total : 0;
+            s.diag_us = us(tp, t0) + static_cast<uint32_t>(diag_begin_ns / 1000ull);
             s.render_us = us(t0, t1);
             s.present_us = us(t1, t2);
             s.audio_us = us(t2, t3);
-            s.pump_us = us(t3, t4);
+            const uint32_t pump = us(t3, t4);
+            const uint32_t begin_us = static_cast<uint32_t>(diag_begin_ns / 1000ull);
+            s.pump_us = pump > begin_us ? pump - begin_us : 0;
             s.pacer_us = us(t4, t5);
+            diag_begin_ns = 0;
             const unsigned long long cc = overlay_game_thread_compile_ns();
             s.compile_us = static_cast<uint32_t>(
                 (cc - prev_compile_ns) / 1000ull);
             prev_compile_ns = cc;
             prev_exit_ns = t5;
+            const uint64_t interp = self_heal_interpreted_insns();
+            s.ticks = d32(now.ticks, prev.ticks);
+            s.bus = d32(now.bus_reads + now.bus_writes, prev.bus_reads + prev.bus_writes);
+            s.swi_lle = d32(now.swi_lle, prev.swi_lle);
+            s.swi_hle = d32(now.swi_hle, prev.swi_hle);
+            s.firmware_hle = d32(now.firmware_hle, prev.firmware_hle);
+            s.dma_unit = d32(now.dma_unit_words, prev.dma_unit_words);
+            s.dma_bulk = d32(now.dma_bulk_words, prev.dma_bulk_words);
+            s.interp = d32(interp, prev_interp);
+            s.scanlines = d32(now.scanlines, prev.scanlines);
+            s.device_runs = d32(now.device_runs, prev.device_runs);
+            prev = now;
+            prev_interp = interp;
+            if (total > 0) {  // the first boundary has no preceding interval
+                const uint32_t v[11] = {s.guest_us, s.devices_us, s.scanline_us, s.diag_us,
+                    s.render_us, s.present_us, s.audio_us, s.pump_us, s.pacer_us,
+                    s.compile_us, s.total_us()};
+                for (int i = 0; i < 11; ++i) sum_us[i] += v[i];
+                const uint32_t u[10] = {s.ticks, s.bus, s.swi_lle, s.swi_hle, s.firmware_hle,
+                    s.dma_unit, s.dma_bulk, s.interp, s.scanlines, s.device_runs};
+                for (int i = 0; i < 10; ++i) sum_units[i] += u[i];
+            }
             ring[total % kSize] = s;
             ++total;
         }
+        void report() const {
+            if (total < 2) return;
+            const double n = static_cast<double>(total - 1);
+            const double frame_ms = sum_us[10] / n / 1000.0;
+            const auto pct = [&](int i) { return sum_us[10] > 0 ? 100.0 * sum_us[i] / sum_us[10] : 0.0; };
+            std::fprintf(stderr,
+                "[GBA-STAGES] frames=%.0f frame_ms=%.4f guest_ms=%.4f devices_ms=%.4f "
+                "scanline_ms=%.4f diag_replay_ms=%.4f render_copy_ms=%.4f present_ms=%.4f "
+                "audio_push_ms=%.4f input_ms=%.4f pacer_ms=%.4f compile_ms=%.4f "
+                "guest_pct=%.1f devices_pct=%.1f scanline_pct=%.1f diag_replay_pct=%.1f "
+                "render_copy_pct=%.1f present_pct=%.1f audio_push_pct=%.1f input_pct=%.1f pacer_pct=%.1f\n",
+                n, frame_ms, sum_us[0] / n / 1000.0, sum_us[1] / n / 1000.0, sum_us[2] / n / 1000.0,
+                sum_us[3] / n / 1000.0, sum_us[4] / n / 1000.0, sum_us[5] / n / 1000.0,
+                sum_us[6] / n / 1000.0, sum_us[7] / n / 1000.0, sum_us[8] / n / 1000.0,
+                sum_us[9] / n / 1000.0, pct(0), pct(1), pct(2), pct(3), pct(4), pct(5), pct(6),
+                pct(7), pct(8));
+            // Tails over the ring (the most recent kSize frames, first excluded).
+            const uint64_t m = std::min<uint64_t>(total - 1, kSize - 1);
+            std::vector<uint32_t> t;
+            t.reserve(m);
+            for (uint64_t i = 0; i < m; ++i) t.push_back(ring[(total - 1 - i) % kSize].total_us());
+            std::sort(t.begin(), t.end());
+            const auto q = [&](double p) { return t.empty() ? 0u : t[std::min<size_t>(t.size() - 1, size_t(p * t.size()))]; };
+            std::fprintf(stderr, "[GBA-TAILS] ring_frames=%zu p50_ms=%.3f p99_ms=%.3f max_ms=%.3f\n",
+                         t.size(), q(0.50) / 1000.0, q(0.99) / 1000.0, t.empty() ? 0.0 : t.back() / 1000.0);
+            std::fprintf(stderr,
+                "[GBA-UNITS] per_frame runtime_ticks=%.0f bus_calls=%.0f swi_bios_lle=%.2f swi_native_hle=%.2f "
+                "firmware_native=%.2f dma_unit_words=%.1f dma_bulk_words=%.1f interpreted_insns=%.1f "
+                "scanlines=%.1f device_runs=%.1f\n",
+                sum_units[0] / n, sum_units[1] / n, sum_units[2] / n, sum_units[3] / n,
+                sum_units[4] / n, sum_units[5] / n, sum_units[6] / n, sum_units[7] / n,
+                sum_units[8] / n, sum_units[9] / n);
+        }
         void dump() const {
-            if (!active() || total == 0) return;
+            if (dump_path.empty() || total == 0) return;
             std::FILE* f = std::fopen(dump_path.c_str(), "w");
             if (!f) return;
-            std::fprintf(f, "frame,guest_us,render_us,present_us,audio_us,"
-                            "pump_us,pacer_us,compile_us\n");
+            std::fprintf(f, "frame,guest_us,devices_us,scanline_us,diag_us,render_us,present_us,"
+                            "audio_us,pump_us,pacer_us,compile_us,ticks,bus,swi_lle,swi_hle,"
+                            "firmware_hle,dma_unit,dma_bulk,interp,scanlines,device_runs\n");
             const uint64_t n = std::min<uint64_t>(total, kSize);
             for (uint64_t i = 0; i < n; ++i) {
                 const FramePhaseSample& s = ring[(total - n + i) % kSize];
-                std::fprintf(f, "%llu,%u,%u,%u,%u,%u,%u,%u\n",
-                    static_cast<unsigned long long>(s.frame), s.guest_us,
-                    s.render_us, s.present_us, s.audio_us, s.pump_us,
-                    s.pacer_us, s.compile_us);
+                std::fprintf(f, "%llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                    static_cast<unsigned long long>(s.frame), s.guest_us, s.devices_us,
+                    s.scanline_us, s.diag_us, s.render_us, s.present_us, s.audio_us, s.pump_us,
+                    s.pacer_us, s.compile_us, s.ticks, s.bus, s.swi_lle, s.swi_hle,
+                    s.firmware_hle, s.dma_unit, s.dma_bulk, s.interp, s.scanlines, s.device_runs);
             }
             std::fclose(f);
             std::fprintf(stderr, "[frame-phase] dumped %llu frames -> %s\n",
@@ -3548,26 +3864,24 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     FramePhaseRing frame_phase;
     uint64_t high_resolution_presented = 0;
     auto present_live_frame = [&]() {
-#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-        const bool had_native_frame=bool(ppu.native_draw_frame());
-#endif
         ppu.set_internal_resolution(args.internal_resolution, opts.high_resolution_affine_provider);
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
         sync_native_draw();
-        if(had_native_frame && !ppu.native_draw_frame())
-            std::memcpy(live_fb.data(),ppu.latched_framebuffer(),ppu.render_bytes());
         if (auto frame=ppu.native_draw_frame()) {
-            const bool presented=win.present_native(frame);
-            if (!presented || framedump_dir)
+            if (!win.present_native(frame))
+                throw native_graphics_error("the GPU could not render the frame");
+            if (framedump_dir)
                 std::memcpy(live_fb.data(),ppu.latched_framebuffer(),ppu.render_bytes());
-            if (presented)return;
-            // A terminal native GPU failure retires capture and its bus write
-            // bookkeeping for the rest of this process. The portable image
-            // above still supplies this frame; subsequent rows use CPU directly.
-            native_draw_failed=true;
-            sync_native_draw();
+            ++native_gpu_presented;
+            return;
         }
-#endif
+        // A fresh/resize bootstrap has no completed frame. Present an explicit
+        // blank until capture completes; never rasterize it on the CPU.
+        std::fill(live_fb.begin(),live_fb.end(),0);
+        win.present(live_fb.data());
+        ++native_bootstrap_presented;
+        return;
+#else
 #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
         const auto* current_hd = ppu.high_resolution();
         if (current_hd && !current_hd->deferred_rendering() && win.hd_jobs_available())
@@ -3588,6 +3902,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
 #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
         if (current_hd && current_hd->deferred_rendering() && !win.hd_jobs_available())
             ppu.set_deferred_hd_rendering(false);
+#endif
 #endif
     };
     auto apply_runtime_view_geometry = [&](ViewGeometry geometry) -> bool {
@@ -3649,7 +3964,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         // in portrait). Evaluated every present so it follows scene changes.
         RunOptions::PresentationRequest request;
         if (opts.presentation_request) opts.presentation_request(&request);
-        win.set_presentation_anchor_top(request.anchor_top);
+        win.set_scene_presentation(request.anchor_top, request.black_bars);
         if (!resize_view_enabled) return false;
         int drawable_w = 0;
         int drawable_h = 0;
@@ -3686,49 +4001,26 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // the Windows timer-resolution bump doesn't apply to headless/TCP
     // batch runs (which intentionally run uncapped).
     std::optional<FramePacer> pacer;
-    // Windowed observe-mode TCP (see Args::tcp_observe_port). Savestate
-    // requests from its thread are executed by the main loop at the next
-    // present, the only point where machine state is consistent.
-    struct ObserverStateRequest {
-        bool save = false;
-        std::string path;
-        bool done = false;
-        bool ok = false;
-        std::string err;
-    };
+    uint64_t last_presented_frame = ppu.frame_count();
+    // Marshal windowed commands to the frame boundary, including captures
+    // and memory mutations. While paused the native event loop keeps serving.
     std::unique_ptr<debug::TcpDebugServer> observer;
+    debug::TcpDebugServer::Context observer_context;
     std::thread observer_thread;
-    std::mutex observer_m;
-    std::condition_variable observer_cv;
-    ObserverStateRequest* observer_pending = nullptr;
-    bool observer_stopping = false;
-    auto observer_request = [&](bool save, const std::string& path,
-                                std::string& err) -> bool {
-        ObserverStateRequest r;
-        r.save = save;
-        r.path = path;
-        std::unique_lock<std::mutex> lk(observer_m);
-        if (observer_stopping || observer_pending) {
-            err = observer_stopping ? "shutting down" : "another request pending";
-            return false;
-        }
-        observer_pending = &r;
-        observer_cv.wait(lk, [&] { return r.done || observer_stopping; });
-        if (!r.done) {
-            observer_pending = nullptr;
-            err = "shutting down";
-            return false;
-        }
-        err = r.err;
-        return r.ok;
+    recomp::diagnostics::OwnerMailbox observer_mailbox(
+        recomp::diagnostics::OwnerMailboxOptions::gba());
+    std::atomic<bool> observer_exited{false};
+    auto observer_request = [&](const std::string& command) -> std::string {
+        auto result = observer_mailbox.call(command);
+        if (result.status == recomp::diagnostics::MailboxStatus::completed)
+            return std::move(result.data);
+        return result.status == recomp::diagnostics::MailboxStatus::stopped
+            ? "{\"ok\":false,\"error\":\"shutting down\"}"
+            : "{\"ok\":false,\"error\":\"shutting down or request pending\"}";
     };
     auto stop_observer = [&]() {
         if (!observer) return;
-        {
-            std::lock_guard<std::mutex> lk(observer_m);
-            observer_stopping = true;
-            observer_cv.notify_all();
-        }
+        observer_mailbox.stop();
         observer->stop();
         if (observer_thread.joinable()) observer_thread.join();
         observer.reset();
@@ -3752,24 +4044,41 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 ? opts.builtin_game_name : GBARECOMP_WINDOW_TITLE;
         win.set_orientation_policy(static_cast<int>(opts.orientation));
 #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
-        win.prefer_gpu_hd(args.internal_resolution > 1
-#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-            || (native_draw_requested && !ppu.view_expanded())
-#endif
-        );
+        win.prefer_gpu_hd(true);
 #endif
         if (!win.open(args.scale, ppu.render_width(), ppu.render_height(),
                       runtime_title,
                       args.screen.empty() ? nullptr : args.screen.c_str(),
                       args.linear_filter, args.sharp_filter,
-                      resize_view_enabled, args.audio_freq,
-                      opts.freely_resizable_window)) {
+                      resize_view_enabled, opts.freely_resizable_window, args.audio_rate)) {
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+            HostWindow::report_graphics_error("Native GPU graphics could not start. A compatible GPU renderer is required.");
+#elif defined(GBARECOMP_ANDROID_LEGACY_RENDERER)
+            HostWindow::report_graphics_error("The game picture could not start on this device.");
+#endif
             gbarecomp::overlay_loader_shutdown();
             runtime_shutdown();
             return 1;
         }
         win.set_integer_scale(args.integer_scale);
         win.set_scanlines(args.scanlines, args.scanline_strength);
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+        if (!win.hd_jobs_available()) {
+            HostWindow::report_graphics_error("Native GPU graphics could not start. A compatible GPU renderer is required.");
+            win.close();
+            gbarecomp::overlay_loader_shutdown();
+            runtime_shutdown();
+            return 1;
+        }
+        // Bind once on the SDL/observer thread. Canonical observers read the
+        // GPU's unfiltered base view; failure is fatal, never CPU rendering.
+        ppu.set_native_draw_enabled(true, [&](const auto& frame, auto& rgb) {
+            if (native_gpu_failed || !win.is_open() || !win.readback_native(frame, rgb))
+                throw native_graphics_error("the GPU could not read back the frame");
+            ++native_gpu_readbacks;
+            return true;
+        });
+#endif
 #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
         if (args.internal_resolution > 1)
             ppu.set_deferred_hd_rendering(win.hd_jobs_available());
@@ -3778,14 +4087,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         sync_native_draw();
 #endif
         // Rebindable input: keybinds.ini (player buttons, recomp-ui generic
-        // format) + config.ini [KeyMap] (system hotkeys), both next to the
-        // exe. Missing files leave the built-in defaults.
+        // format) + config.ini [KeyMap] (system hotkeys), both in the config
+        // directory. Missing files leave the built-in defaults.
         {
-            std::string exe_dir = ".";
-            if (argc > 0 && argv[0] && argv[0][0]) {
-                std::filesystem::path p(argv[0]);
-                if (p.has_parent_path()) exe_dir = p.parent_path().string();
-            }
+            const std::string exe_dir = player_dir.string();
             win.load_input_config(exe_dir.c_str(),
                                   opts.assist_tools_enabled_by_default,
                                   opts.assist_fast_forward_multiplier_default,
@@ -3819,30 +4124,50 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             octx.ppu = &ppu;
             octx.misses_query = []() { return gbarecomp::self_heal_misses_json(); };
             octx.extension = tcp_extension;
-            octx.savestate_save = [&](const std::string& p, std::string& e) {
-                return observer_request(true, p, e);
+            octx.savestate_save = do_savestate_save;
+            octx.savestate_load = [&](const std::string& path, std::string& error) {
+                const bool ok = do_savestate_load(path, error);
+                if (ok) {
+                    runtime_request_present_unwind();
+                    last_presented_frame = ppu.frame_count() - 1;
+                    if (pacer) pacer->reset();
+                }
+                return ok;
             };
-            octx.savestate_load = [&](const std::string& p, std::string& e) {
-                return observer_request(false, p, e);
+            octx.pause = [&]() {
+                host_paused = true;
+                bus.audio().discard_playback();
+                win.reset_audio();
             };
+            octx.resume = [&]() {
+                bus.audio().discard_playback();
+                win.reset_audio();
+                host_paused = false;
+                if (pacer) pacer->reset();
+            };
+            octx.quit = []() {}; // Socket thread acknowledges before signaling exit.
             octx.run_status = [&]() -> std::string {
-                char buf[192];
+                char buf[256];
                 std::snprintf(buf, sizeof(buf),
-                    "{\"ok\":true,\"run\":\"windowed\",\"parked\":false,"
+                    "{\"ok\":true,\"run\":\"%s\",\"parked\":%s,"
                     "\"pc\":\"0x%08X\",\"frame\":%llu,\"vblank_starts\":%llu}",
+                    host_paused ? "paused" : "running", host_paused ? "true" : "false",
                     static_cast<unsigned>(g_cpu.R[15]),
                     static_cast<unsigned long long>(ppu.frame_count()),
                     static_cast<unsigned long long>(g_runtime_vblank_starts));
                 return std::string(buf);
             };
+            observer_context = octx;
+            octx.guest_request = observer_request;
             const int observe_port = args.tcp_observe_port;
             debug::TcpDebugServer* server_ptr = observer.get();
-            observer_thread = std::thread([server_ptr, octx, observe_port]() {
+            observer_thread = std::thread([&, server_ptr, octx, observe_port]() {
                 server_ptr->run(observe_port, octx);
+                observer_exited.store(true);
             });
             std::fprintf(stderr,
                          "[gbarecomp:runtime] windowed observe TCP on 127.0.0.1:%d "
-                         "(reads, touch_*, game commands, queued savestates; no step)\n",
+                         "(guest-thread commands, pause/resume, captures and savestates)\n",
                          observe_port);
         }
         if (args.fullscreen) win.set_fullscreen(args.fullscreen);
@@ -4101,6 +4426,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             runtime_ui_extras.push_back(enhanced_item);
         }
 
+        if (win.touch_controls_available())
+            runtime_ui_extras.push_back(touch_controls_ui_item());
+
         RecompRuntimeUiItem fps_item{};
         fps_item.key         = GBARECOMP_UI_KEY_FPS;
         fps_item.section     = "Display";
@@ -4171,8 +4499,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         std::filesystem::remove(suspend_marker_path(), ec);
     };
     bool suspend_on_exit = false;  // OS termination keeps the marker
-
-    uint64_t last_presented_frame = ppu.frame_count();
 
     struct RewindPoint {
         uint64_t frame = 0;
@@ -4321,30 +4647,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     auto pump_host_input = [&]() {
         if (!args.window) return;
         capture_rewind_point();
+        if (observer_exited.load()) host_quit = true;
         auto ev = win.pump();
         if (observer) {
-            // Observe-mode TCP savestate requests run here, at a present
-            // boundary on the guest thread.
-            std::lock_guard<std::mutex> lk(observer_m);
-            if (observer_pending && !observer_pending->done) {
-                ObserverStateRequest* r = observer_pending;
-                r->ok = r->save ? do_savestate_save(r->path, r->err)
-                                : do_savestate_load(r->path, r->err);
-                // A restore inside the present-in-place hook must not resume
-                // the guest in the pre-restore host call chain.
-                if (!r->save && r->ok) runtime_request_present_unwind();
-                if (!r->save && r->ok) {
-                    last_presented_frame = ppu.frame_count() - 1;
-                    if (pacer) pacer->reset();
-                }
-                std::printf("observer_savestate_%s path=\"%s\" ok=%d\n",
-                            r->save ? "saved" : "loaded", r->path.c_str(),
-                            r->ok ? 1 : 0);
-                std::fflush(stdout);
-                r->done = true;
-                observer_pending = nullptr;
-                observer_cv.notify_all();
-            }
+            observer_mailbox.poll([&](const std::string& command,
+                                     recomp::diagnostics::MailboxReply& reply) {
+                reply.assign(debug::TcpDebugServer::execute(observer_context, command));
+            });
         }
         ++assist_script_pump;
         while (assist_script_index < assist_script_events.size() &&
@@ -4789,16 +5098,16 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // relies on the per-frame runner loop (which present-in-place bypasses).
     const char* pip_env = std::getenv("GBARECOMP_PRESENT_IN_PLACE");
     const bool present_in_place =
-        (pip_env ? pip_env[0] != '0' : true) && !ws_sidecar_enabled();
+        (pip_env ? pip_env[0] != '0' : opts.present_in_place) && !ws_sidecar_enabled();
 
     // ── Diagnostic replay: capture (default for interactive play) or playback.
     // Inputs are sampled at the present-in-place VBlank hook, the one frame
     // boundary that is identical in a live session and in playback; sessions
     // without that hook (GBARECOMP_PRESENT_IN_PLACE=0) are not captured.
     const std::filesystem::path diag_exe_path(argc > 0 && argv[0] ? argv[0] : "");
-    const std::filesystem::path diag_exe_dir =
-        diag_exe_path.has_parent_path() ? diag_exe_path.parent_path()
-                                        : std::filesystem::path(".");
+    const std::filesystem::path diag_exe_dir = player_dir;
+    const auto player_config = player_config_file(
+        player_dir, opts.launcher_config_filename, "config.ini");
     DiagnosticReplayConfig diag_config;
     diag_config.tag = diag_exe_path.stem().string();
     if (diag_config.tag.empty()) diag_config.tag = "gbarecomp";
@@ -4817,7 +5126,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             diag_config.history_bytes = static_cast<std::size_t>(n) * 1024u * 1024u;
     }
     diag_config.sidecars = {
-        {(diag_exe_dir / "config.ini").string(), ".config.ini"},
+        {player_config.string(), ".config.ini"},
         {args.config, ".game.toml"},
         {(diag_exe_dir / "mods" / "state.toml").string(), ".mods.toml"},
         {args.save_path, ".sav"},
@@ -4974,8 +5283,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         gbarecomp::overlay_set_adoption_mode(gbarecomp::OverlayAdoptionMode::Replay);
     } else {
         bool want = diagnostic_replay_setting(
-            (diag_exe_dir / "config.ini").string(), opts.diagnostic_replay_default);
+            player_config.string(), opts.diagnostic_replay_default);
 #if defined(GBARECOMP_ENABLE_MODS)
+        // Read only the host preference even when no gameplay catalog was
+        // activated. Catalog loading and activation remain disabled in netplay.
+        const int saved_recording = mod_runtime_saved_diagnostic_replay_enabled(
+            diag_exe_dir / "mods");
+        if (saved_recording >= 0) want = saved_recording != 0;
         if (mods_ready && gba_mod_diagnostic_replay_enabled() >= 0)
             want = gba_mod_diagnostic_replay_enabled() != 0;
 #endif
@@ -4986,19 +5300,18 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                                  "while GBARECOMP_CHEATS is active\n");
             want = false;
         }
-        if (want && mod_cheats_active) {
-            std::fprintf(stderr, "[gbarecomp:diagnostics] replay capture disabled "
-                                 "while mod cheats are enabled\n");
-            want = false;
-        }
+        // Committed mod programs run at the same frame boundary during
+        // recording and replay; the existing mods-state sidecar retains the
+        // selected catalog settings. Honor the player's recording choice.
         if (want && args.window && args.tcp_port <= 0) {
-            if (present_in_place)
+            if (present_in_place) {
                 if (diag.start_recording(diag_config, diag_host))
                     gbarecomp::overlay_set_adoption_mode(
                         gbarecomp::OverlayAdoptionMode::Boundary);
-            else
+            } else {
                 std::fprintf(stderr, "[gbarecomp:diagnostics] replay capture needs "
                                      "present-in-place; not recording\n");
+            }
         }
     }
     if (args.window && present_in_place) {
@@ -5011,6 +5324,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 // The previous frame has executed: fingerprint it before any
                 // host work at this boundary.
                 const bool repeated_boundary = diag.repeated_boundary();
+                const uint64_t fp_tp = FramePhaseRing::now_ns();
                 diag.frame_end();
                 const bool phase_active = frame_phase.active();
                 uint64_t fp_t0 = 0;
@@ -5023,11 +5337,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     (frame % static_cast<uint64_t>(
                          fast_forward_multiplier) == 0);
                 if (present_frame) {
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+                    (void)sync_resize_driven_view();
+                    if (!ppu.native_draw_frame())
+                        std::fill(live_fb.begin(),live_fb.end(),0);
+#else
                     const bool view_changed = sync_resize_driven_view();
                     if (ppu.has_latched_framebuffer() && !view_changed) {
-#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-                        if (!ppu.native_draw_frame())
-#endif
                         std::memcpy(live_fb.data(), ppu.latched_framebuffer(),
                                     ppu.render_bytes());
                     } else {
@@ -5035,6 +5351,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                                    bus.io().raw(), bus.vram_read_view().data(), bus.oam_ptr(),
                                    bus.pal_ptr());
                     }
+#endif
                 }
                 if (phase_active) fp_t1 = FramePhaseRing::now_ns();
                 if (present_frame) present_live_frame();
@@ -5055,7 +5372,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 if (input_replay_requested && !(repeated_boundary && diag.recording()))
                     apply_input_replay();
                 // Every host input for the next frame is final here.
-                diag.frame_begin('h');
+                {
+                    const uint64_t fp_db = FramePhaseRing::now_ns();
+                    diag.frame_begin('h');
+                    frame_phase.diag_begin_ns += FramePhaseRing::now_ns() - fp_db;
+                }
                 if (diag.playing() && (diag.finished() || diag.failed()))
                     host_quit = true;
                 if (phase_active) fp_t4 = FramePhaseRing::now_ns();
@@ -5066,12 +5387,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 last_presented_frame = frame;
                 if (present_frame) {
                     ++frames_presented;
-                    if (args.frames >= 0 && frames_presented >= args.frames)
+                    if ((args.frames >= 0 && frames_presented >= args.frames) ||
+                        gbarecomp::capture::should_exit())
                         host_quit = true;
                     if (pacer) pacer->wait_for_next_frame(banked_frames);
                 }
                 if (phase_active) {
-                    frame_phase.record(frame, fp_t0, fp_t1, fp_t2, fp_t3,
+                    frame_phase.record(frame, fp_tp, fp_t0, fp_t1, fp_t2, fp_t3,
                                        fp_t4, FramePhaseRing::now_ns());
                 }
             }
@@ -5327,6 +5649,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // more frames past the restored frame counter instead of breaking on the
     // first step when the loaded index already exceeds the cap.
     const uint64_t headless_base_frame = ppu.frame_count();
+    if (capture_script_requested) input_replay_base = headless_base_frame;
     // Passive bounded headless runs need no per-frame host work. Keep their
     // guest call stack intact just like windowed play and unwind only after the
     // requested final VBlank. Emerald's IRQ-driven SoundMainRAM mixer is a
@@ -5453,6 +5776,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 // HALT-driven games advance frames here rather than in the
                 // present-in-place hook; both boundaries are captured.
                 const bool repeated_boundary = diag.repeated_boundary();
+                const uint64_t fp_tp = FramePhaseRing::now_ns();
                 diag.frame_end();
                 const bool phase_active = frame_phase.active();
                 uint64_t fp_t0 = 0;
@@ -5465,11 +5789,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     (frame % static_cast<uint64_t>(
                          fast_forward_multiplier) == 0);
                 if (present_frame) {
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+                    (void)sync_resize_driven_view();
+                    if (!ppu.native_draw_frame())
+                        std::fill(live_fb.begin(),live_fb.end(),0);
+#else
                     const bool view_changed = sync_resize_driven_view();
                     if (ppu.has_latched_framebuffer() && !view_changed) {
-#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-                        if (!ppu.native_draw_frame())
-#endif
                         std::memcpy(live_fb.data(), ppu.latched_framebuffer(),
                                     ppu.render_bytes());
                     } else {
@@ -5477,6 +5803,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                                    bus.io().raw(), bus.vram_read_view().data(), bus.oam_ptr(),
                                    bus.pal_ptr());
                     }
+#endif
                 }
                 if (phase_active) fp_t1 = FramePhaseRing::now_ns();
                 if (present_frame) present_live_frame();
@@ -5498,7 +5825,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 pump_mid_frame = false;
                 if (input_replay_requested && !(repeated_boundary && diag.recording()))
                     apply_input_replay();
-                diag.frame_begin('l');
+                {
+                    const uint64_t fp_db = FramePhaseRing::now_ns();
+                    diag.frame_begin('l');
+                    frame_phase.diag_begin_ns += FramePhaseRing::now_ns() - fp_db;
+                }
                 if (diag.playing() && (diag.finished() || diag.failed()))
                     host_quit = true;
                 if (phase_active) fp_t4 = FramePhaseRing::now_ns();
@@ -5507,7 +5838,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 last_presented_frame = frame;
                 if (present_frame) {
                     ++frames_presented;
-                    if (args.frames >= 0 && frames_presented >= args.frames) {
+                    if ((args.frames >= 0 && frames_presented >= args.frames) ||
+                        gbarecomp::capture::should_exit()) {
                         host_quit = true;
                     }
                     // Normal play presents/paces every frame. Fast-forward
@@ -5516,7 +5848,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     if (pacer) pacer->wait_for_next_frame(banked_frames);
                 }
                 if (phase_active) {
-                    frame_phase.record(frame, fp_t0, fp_t1, fp_t2, fp_t3,
+                    frame_phase.record(frame, fp_tp, fp_t0, fp_t1, fp_t2, fp_t3,
                                        fp_t4, FramePhaseRing::now_ns());
                 }
             }
@@ -5566,6 +5898,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             break;
         }
     }
+    gbarecomp::capture::finish();
     const double gameplay_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - gameplay_begin).count();
     const uint64_t gameplay_end_frame = ppu.frame_count();
@@ -5573,7 +5906,93 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     // pacer, live_fb, …) go out of scope at function return.
     runtime_set_frame_present_hook(nullptr);
     runtime_set_host_service_hook(nullptr);
-    frame_phase.dump();  // HP-002: flush the phase ring (env-gated CSV)
+    frame_phase.dump();  // HP-002: CSV of the always-on ring when requested
+    std::fprintf(stderr, "[GBA-PATH-AUDIT] phase=exit build=%s execution=%s debug_rings=%d fallback=linked\n",
+        GBARECOMP_BUILD_PROFILE, GBARECOMP_EXECUTION_PROFILE, GBARECOMP_DEBUG_RINGS);
+    // Path audit: what this build and session actually ran (HLE-HEADROOM A2).
+    std::fprintf(stderr,
+        "[GBA-PATH-AUDIT] bios=%s firmware_irq_wait=%s bios_build=%s scanline=%s memory=%s "
+        "dma_ram=%s hd_sampler=%s presentation=%s mp2k_selection=%s cpu=%s\n",
+        gba::bios_hle_mode_name(gba::bios_hle_mode()), args.bios_hle ? "native" : "bios-lle",
+        args.bios_hle ? "HLE" : "LLE",
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+        "native-owned-frame-gpu-required",
+#elif defined(GBARECOMP_ANDROID_LEGACY_RENDERER)
+        "android-legacy-software-tile-spans",
+#else
+        "LLE-per-pixel",
+#endif
+#if defined(GBARECOMP_NATIVE_MEMORY)
+        "HLE",
+#else
+        "LLE",
+#endif
+        gba::dma_ram_implementation(), gba::GbaHighResolutionFrame::sampler_implementation(),
+        runtime::ColorLut::upload_implementation(),
+#if defined(GBARECOMP_MP2K_SELECTION_HLE)
+        "native MP2K PCM mixer (supported mono/stereo SoundMainRAM only; other driver work remains guest)",
+#else
+        "LLE(guest driver)",
+#endif
+        g_force_interp ? "interpreter" : "static-recompiled");
+    std::fprintf(stderr,
+        "[GBA-PATH-AUDIT] native_regions=%d native_ram_code_views=%d native_draw_jobs=%d "
+        "gpu_hd=%d deferred_hd=%d "
+        "diagnostic_replay=%s rewind_seconds=%u fast_forward_multiplier=%d view_width=%u "
+        "internal_resolution=%d\n",
+#if defined(GBARECOMP_NATIVE_REGIONS)
+        1,
+#else
+        0,
+#endif
+#if defined(GBARECOMP_NATIVE_RAM_CODE_VIEWS)
+        1,
+#else
+        0,
+#endif
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+        1,
+#else
+        0,
+#endif
+#if defined(GBARECOMP_GPU_HD_EXPERIMENT)
+        1,
+#else
+        0,
+#endif
+#if defined(GBARECOMP_DEFERRED_HD_EXPERIMENT)
+        1,
+#else
+        0,
+#endif
+        diag.recording() ? "recording" : (diag.playing() ? "playing" : "off"),
+        static_cast<unsigned>(opts.rewind_history_seconds), fast_forward_multiplier,
+        ppu.render_width(), args.internal_resolution);
+    {
+        std::uint64_t healed = 0, native_calls = 0, inflight = 0, failed = 0;
+        overlay_counters(&healed, &native_calls, &inflight, &failed);
+        std::fprintf(stderr,
+            "[GBA-PATH-AUDIT] interpreted_insns=%llu healed_native_functions=%llu "
+            "healed_native_calls=%llu native_region_insns=%llu swi_bios_lle=%llu "
+            "swi_native_hle=%llu firmware_native=%llu dma_unit_words=%llu "
+            "dma_bulk_words=%llu runtime_ticks=%llu block_boundaries=%llu bus_calls=%llu\n",
+            static_cast<unsigned long long>(self_heal_interpreted_insns()),
+            static_cast<unsigned long long>(healed), static_cast<unsigned long long>(native_calls),
+#if defined(GBARECOMP_NATIVE_REGIONS)
+            static_cast<unsigned long long>(runtime_native_region_instruction_count()),
+#else
+            0ull,
+#endif
+            static_cast<unsigned long long>(g_gba_stage.swi_lle),
+            static_cast<unsigned long long>(g_gba_stage.swi_hle),
+            static_cast<unsigned long long>(g_gba_stage.firmware_hle),
+            static_cast<unsigned long long>(g_gba_stage.dma_unit_words),
+            static_cast<unsigned long long>(g_gba_stage.dma_bulk_words),
+            static_cast<unsigned long long>(g_gba_stage.ticks),
+            static_cast<unsigned long long>(g_gba_stage.block_boundaries),
+            static_cast<unsigned long long>(g_gba_stage.bus_reads + g_gba_stage.bus_writes));
+    }
+    frame_phase.report();
     // HP-002: flush the opt-in MMIO write ring (gba_io.cpp) to CSV.
     // GBARECOMP_MMIO_DUMP=<path> arms capture. Offline analysis derives the scanline of
     // each write as (cycle % 280896) / 1232 — e.g. histogramming BG scroll
@@ -5624,11 +6043,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         runtime_ui_context.ui = nullptr;
 #endif
         stop_observer();
-        win.close();
     }
 
-    // Through the wrapper: the web notice does not depend on HostWindow, so
-    // running after win.close() is fine.
+    // Keep the GPU context alive through final state/image capture. The web
+    // save notification itself does not depend on HostWindow.
     bool save_ok = flush_save_notify();
     bus.audio().log_shadow_summary("exit");
     if (!suspend_on_exit) clear_suspend_marker();
@@ -5685,10 +6103,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         }
         const uint8_t* dump_pixels = fb.data();
         unsigned dump_width = ppu.render_width(), dump_height = ppu.render_height();
+#if !defined(GBARECOMP_NATIVE_DRAW_JOBS)
         if (!fresh && ppu.high_resolution_framebuffer()) {
             dump_pixels = ppu.high_resolution_framebuffer();
             dump_width = ppu.high_resolution()->width(); dump_height = ppu.high_resolution()->height();
         }
+#endif
         if (!args.dump_bmp.empty() &&
             !write_bmp(args.dump_bmp, dump_pixels, dump_width, dump_height)) {
             std::fprintf(stderr,
@@ -5703,7 +6123,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         }
     }
 
+    if (args.window) win.close();
+
 #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    std::fprintf(stderr, "[GBA-PATH-AUDIT] picture_backend=native-gpu-required picture_gpu_frames=%llu picture_bootstrap_blank_frames=%llu picture_gpu_readbacks=%llu picture_gpu_failure=%d\n",
+        (unsigned long long)native_gpu_presented, (unsigned long long)native_bootstrap_presented,
+        (unsigned long long)native_gpu_readbacks, native_gpu_failed ? 1 : 0);
     std::printf("native_draw rows=%llu frames=%llu pixel_reads=%llu\n",
         (unsigned long long)ppu.native_draw_rows(),
         (unsigned long long)ppu.native_draw_frames(),
@@ -5760,7 +6185,10 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
     gbarecomp::overlay_loader_shutdown();
     runtime_shutdown();
     if (diag_exit) return diag_exit;
-    return save_ok && gpu_dump_ok ? 0 : 1;
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    if (native_gpu_failed) return 1;
+#endif
+    return save_ok && gpu_dump_ok && !mod_cheat_failed && !gbarecomp::capture::failed() ? 0 : 1;
 }
 
 }  // namespace gbarecomp

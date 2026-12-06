@@ -3,10 +3,14 @@
 #include "multiplayer_pacing.h"
 #include "host_window.h"
 #include "gba_bios.h"
+#include "bios_hle.h"
 #include "sha1.h"
+#include "runtime_stats.h"
+#include "execution_coverage.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <stdexcept>
 
@@ -61,6 +65,23 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
     }
     config.links={std::move(link)};
     GbaMultiplayerSession simulation(std::move(config));
+    struct CoverageReport {
+        GbaMultiplayerSession& simulation;
+        unsigned players;
+        ~CoverageReport() {
+            gba::Mp2kNativeAudit total;
+            for (unsigned id = 0; id < players; ++id) {
+                const auto& audit = simulation.machine(id).bus.mp2k_native_audit();
+                total.calls += audit.calls;
+                total.native += audit.native;
+                total.guest_family += audit.guest_family;
+                total.guest_bytes += audit.guest_bytes;
+                total.guest_window += audit.guest_window;
+                total.guest_input += audit.guest_input;
+            }
+            report_execution_coverage(total, std::uncaught_exceptions() == 0);
+        }
+    } coverage{simulation, players};
     simulation.set_native_slices(true);
     for (unsigned id=0;id<players;++id) {
         auto& m=simulation.machine(id);
@@ -85,7 +106,7 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
     options.identity=std::string(launch.medium==GbaLinkMedium::Wireless ? "gba-wireless/1:" : "gba-cable/1:")+launch.program_id+":"+launch.build_identity+":"+
         boot.expected_rom_sha1+":"+boot.bios->sha1_hex()+":"+
         std::to_string(static_cast<unsigned>(boot.save.type))+":"+std::to_string(boot.save.size)+":"+
-        gba_netplay_seat_identity(launch)+":native-lle";
+        gba_netplay_seat_identity(launch)+(gba::bios_hle_build_default() ? ":bios-hle" : ":bios-lle");
     const auto identity_digest=gba::sha1(reinterpret_cast<const std::uint8_t*>(options.identity.data()),options.identity.size());
     options.build_fingerprint=std::uint32_t(identity_digest.bytes[0])|
         (std::uint32_t(identity_digest.bytes[1])<<8)|(std::uint32_t(identity_digest.bytes[2])<<16)|
@@ -113,26 +134,65 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
         unsigned seat;
         ~DetachPresentation() { simulation.input_machine(seat).ppu.set_presentation_observer(nullptr); }
     } detach{simulation, launch.local_seat};
+    HostWindow window;
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    const auto graphics_error=[](const char* reason) {
+        HostWindow::report_graphics_error(reason);
+        return std::runtime_error(std::string("Native GPU graphics are required: ")+reason);
+    };
+    window.prefer_gpu_hd(true);
+#endif
+    if (!window.open(boot.scale,initial_width,160,boot.title.c_str(),boot.screen.c_str(),
+            boot.linear_filter,boot.sharp_filter,adaptive,true,boot.audio_rate)) {
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+        throw graphics_error("the netplay GPU window could not start");
+#else
+        throw std::runtime_error("cannot open netplay window");
+#endif
+    }
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+    if (!window.hd_jobs_available())
+        throw graphics_error("a compatible GPU renderer is required for netplay");
+    // Only this host mirror has a GPU reader. Rollback machines and their
+    // snapshots remain independent of window geometry and host pixels.
+    presentation->set_native_pixel_reader([&](const auto& frame, auto& rgb) {
+        if (!window.is_open() || !window.readback_native(frame,rgb) ||
+            rgb.size()!=std::size_t(frame->width())*frame->height()*3)
+            throw graphics_error("the GPU could not capture the netplay image");
+        return true;
+    });
+#endif
+    window.load_input_config(boot.config_directory.string().c_str(),false);
+    window.set_fullscreen(boot.fullscreen); window.set_volume(boot.volume);
+    window.set_fps_readout(boot.show_fps);
+    // A peer must have a working presentation before opening either transport;
+    // a graphics startup failure must not leave another player connecting.
     GbaNetplayMatch match(simulation,std::move(options));
     const auto transport=gba_netplay_transport(launch);
     if ((transport==GbaNetplayTransport::Hub ?
             rnet_session_start_lan_hub(match.transport(),launch.bind_endpoint.c_str()) :
             rnet_session_start_lan(match.transport(),launch.bind_endpoint.c_str(),launch.peer_endpoint.c_str())))
         throw std::runtime_error("cannot open netplay transport");
-    HostWindow window;
-    if (!window.open(boot.scale,initial_width,160,boot.title.c_str(),boot.screen.c_str(),
-            boot.linear_filter,boot.sharp_filter,adaptive,true))
-        throw std::runtime_error("cannot open netplay window");
-    window.load_input_config(boot.config_directory.string().c_str(),false);
-    window.set_fullscreen(boot.fullscreen); window.set_volume(boot.volume);
-    window.set_fps_readout(boot.show_fps);
     std::uint16_t buttons=0;
     match.sample_local=[&](std::uint32_t) { return buttons; };
     GbaNetplayPacer pacer;
     GbaNetplayOutput output;
     std::string previous_title;
     bool closing=false;
-    while (true) {
+    // Always-on stage record for the netplay loop: simulation (including
+    // rollback resimulation), presentation and audio push per forwarded tick,
+    // printed with the unit counters on every exit.
+    struct NetplayStages {
+        std::chrono::steady_clock::duration sim{}, present{}, audio{};
+        std::uint64_t forwarded=0;
+        ~NetplayStages() {
+            const double n=forwarded ? double(forwarded) : 1.0;
+            const auto ms=[n](auto d) { return std::chrono::duration<double,std::milli>(d).count()/n; };
+            std::fprintf(stderr,"[GBA-STAGES] path=netplay frames=%llu sim_ms=%.4f present_ms=%.4f audio_push_ms=%.4f\n",
+                static_cast<unsigned long long>(forwarded),ms(sim),ms(present),ms(audio));
+            gba_stage_report_units("netplay",forwarded);
+        }
+    } stages;    while (true) {
         if (launch.pump_lobby) launch.pump_lobby();
         const auto events=window.pump();
         if (events.terminating) return 0; // keep the previous durable pair
@@ -160,7 +220,8 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
         // simulation. A save hotkey requests a confirmed paired save-and-leave.
         const auto now=GbaNetplayPacer::Clock::now();
         const auto step=match.poll(pacer.ready(now));
-        if (step==GbaNetplayMatch::Step::Forward) pacer.forwarded(now);
+        stages.sim+=GbaNetplayPacer::Clock::now()-now;
+        if (step==GbaNetplayMatch::Step::Forward) { pacer.forwarded(now); ++stages.forwarded; }
         if (match.phase()==GbaNetplayMatch::Phase::Failed)
             throw std::runtime_error(match.error());
         if (match.checkpoint_pending() && !boot.finish_tick) closing=true;
@@ -192,6 +253,17 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
         if (match.take_output(output)) {
             // Canonical consoles keep no raster. After a mid-frame restore,
             // wait for a complete private presentation, while audio advances.
+            const auto present_start=std::chrono::steady_clock::now();
+#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+            if (const auto frame=presentation->native_frame()) {
+                const unsigned width=presentation->logical_width();
+                if (!window.set_surface_size(width,160))
+                    throw graphics_error("the netplay GPU surface could not resize");
+                window.set_view_margins((width-240)/2,(width-240)-(width-240)/2,0,0);
+                if (!window.present_native(frame))
+                    throw graphics_error("the GPU could not present the netplay frame");
+            }
+#else
             if (const auto* pixels=presentation->pixels()) {
                 const unsigned width=presentation->logical_width();
                 if (!window.set_surface_size(width,160))
@@ -199,11 +271,15 @@ int run(const GbaNetplayLaunch& launch,const GbaNetplayBoot& boot) {
                 window.set_view_margins((width-240)/2,(width-240)-(width-240)/2,0,0);
                 window.present(pixels,presentation->width(),presentation->height());
             }
+#endif
+            const auto audio_start=std::chrono::steady_clock::now();
+            stages.present+=audio_start-present_start;
             std::size_t offset=0;
             for (const auto& block:output.audio_blocks) {
                 window.push_audio_block(output.audio.data()+offset,block.count,block.rate);
                 offset+=block.count;
             }
+            stages.audio+=std::chrono::steady_clock::now()-audio_start;
         }
         if (step==GbaNetplayMatch::Step::Idle) pacer.idle();
     }
